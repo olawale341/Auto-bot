@@ -1,30 +1,25 @@
 package com.example.autobot
 
-import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
 import android.app.Activity
-import android.app.Service
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Path
-import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
-import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.WindowManager
-import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -41,10 +36,11 @@ object DataStore {
     var singlePassword = ""
     var currentIndex = 0
     var speedMultiplier: Float = 1.0f
+    val takenNumbers = mutableListOf<String>()
 
-    fun getStepDelay(): Long {
+    fun getDelay(baseMs: Long): Long {
         val speed = speedMultiplier.coerceIn(0.1f, 10.0f)
-        return (600L / speed).toLong().coerceIn(80L, 3500L)
+        return (baseMs / speed).toLong().coerceIn(100L, 5000L)
     }
 
     fun formatTo10Digits(raw: String): String {
@@ -72,22 +68,50 @@ object DataStore {
             file.readLines().map { formatTo10Digits(it) }.filter { it.isNotEmpty() }
         } else emptyList()
     }
+
+    fun addTakenNumber(context: Context, entry: String) {
+        if (!takenNumbers.contains(entry)) {
+            takenNumbers.add(entry)
+            val file = File(context.filesDir, "taken_numbers.txt")
+            file.appendText("$entry\n")
+        }
+    }
+
+    fun loadTakenNumbers(context: Context): List<String> {
+        val file = File(context.filesDir, "taken_numbers.txt")
+        return if (file.exists()) {
+            file.readLines().filter { it.isNotBlank() }
+        } else emptyList()
+    }
+
+    fun clearTakenNumbers(context: Context) {
+        takenNumbers.clear()
+        val file = File(context.filesDir, "taken_numbers.txt")
+        if (file.exists()) file.delete()
+    }
 }
 
-// ================= 1. SETUP SCREEN =================
+// ================= MAIN WINPESA BROWSER ACTIVITY =================
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var etPassword: EditText
-    private lateinit var etStartIndex: EditText
-    private lateinit var tvFileStatus: TextView
-    private lateinit var tvSpeedLabel: TextView
-    private lateinit var sbSpeed: SeekBar
+    private lateinit var webView: WebView
+    private lateinit var tvAccInfo: TextView
+    private lateinit var btnAuto: Button
+    private lateinit var btnData: Button
+    private lateinit var btnRedNext: Button
+
+    private var isAutoRunning = false
+    private val autoHandler = Handler(Looper.getMainLooper())
     private val PICK_FILE_CODE = 1001
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Load saved state
         val prefs = getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE)
+        DataStore.singlePassword = prefs.getString("saved_pass", "") ?: ""
+        DataStore.speedMultiplier = prefs.getFloat("saved_speed", 1.0f)
+        DataStore.currentIndex = (prefs.getInt("saved_start_index", 1) - 1).coerceAtLeast(0)
 
         val savedList = DataStore.loadNumbersFromFile(this)
         if (savedList.isNotEmpty()) {
@@ -95,102 +119,382 @@ class MainActivity : AppCompatActivity() {
             DataStore.numbers.addAll(savedList)
         }
 
-        val rootScroll = ScrollView(this)
-        val layout = LinearLayout(this).apply {
+        DataStore.takenNumbers.clear()
+        DataStore.takenNumbers.addAll(DataStore.loadTakenNumbers(this))
+
+        // Create Full App Layout (Top Bar + WebView + Bottom Dock)
+        val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 40, 40, 40)
+            setBackgroundColor(Color.BLACK)
         }
-        rootScroll.addView(layout)
 
-        val tvTitle = TextView(this).apply {
-            text = "AutoBot Setup"
-            textSize = 22f
+        // 1. TOP STATUS BAR (Acc #, Auto Button, Data Button)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(16, 12, 16, 12)
+            setBackgroundColor(Color.parseColor("#15171C"))
+        }
+
+        tvAccInfo = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#FFCC00"))
+            setPadding(0, 0, 10, 0)
+        }
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 0, 1.0f)
+        }
+
+        btnAuto = Button(this).apply {
+            text = "▶ AUTO"
+            textSize = 11f
             setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(0, 10, 0, 20)
+            setBackgroundColor(Color.parseColor("#28A745"))
+            setPadding(14, 4, 14, 4)
+            minHeight = 0
+            minimumHeight = 0
+            setOnClickListener { toggleAuto() }
         }
 
-        val btnOverlay = Button(this).apply {
-            text = "1. Grant Floating Permission"
-            setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
-                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                } else {
-                    Toast.makeText(this@MainActivity, "Overlay already enabled!", Toast.LENGTH_SHORT).show()
+        btnData = Button(this).apply {
+            text = "⚙ DATA"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#6C5CE7"))
+            setPadding(14, 4, 14, 4)
+            minHeight = 0
+            minimumHeight = 0
+            setOnClickListener { showSettingsDialog() }
+        }
+
+        topBar.addView(tvAccInfo)
+        topBar.addView(spacer)
+        topBar.addView(btnAuto)
+        topBar.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(12, 0) })
+        topBar.addView(btnData)
+
+        // 2. EMBEDDED WINPESA WEBVIEW
+        webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                cacheMode = WebSettings.LOAD_NO_CACHE
+                userAgentString = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+            }
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
                 }
             }
+            webChromeClient = WebChromeClient()
         }
 
-        val btnAccess = Button(this).apply {
-            text = "2. Turn On Accessibility"
+        // 3. BOTTOM CONTROL DOCK (1.LOGIN | 2.MAHARA | 3.BET | 4.NEXT)
+        val bottomDock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 0)
+            setBackgroundColor(Color.parseColor("#090A0D"))
+        }
+
+        val btnBlueLogin = Button(this).apply {
+            text = "1.LOGIN"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#007BFF"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                webView.loadUrl("https://winpesa.ng/login")
             }
         }
 
-        val savedSpeed = prefs.getFloat("saved_speed", 1.0f)
-        tvSpeedLabel = TextView(this).apply {
-            text = "⚡ Speed: ${String.format("%.1fx", savedSpeed)}"
-            setTextColor(Color.parseColor("#00FFCC"))
-            textSize = 15f
-            setPadding(0, 20, 0, 5)
+        val btnOrangeMahara = Button(this).apply {
+            text = "2.MAHARA"
+            textSize = 10f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#FF8C00"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        sbSpeed = SeekBar(this).apply {
+        val btnGreenBet = Button(this).apply {
+            text = "3.BET"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#28A745"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        // RED 4.NEXT: Clears cache, wipes session, advances index, and reloads!
+        btnRedNext = Button(this).apply {
+            text = "4.NEXT"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#DC3545"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                wipeCacheAndAdvanceToNext()
+            }
+        }
+
+        bottomDock.addView(btnBlueLogin)
+        bottomDock.addView(btnOrangeMahara)
+        bottomDock.addView(btnGreenBet)
+        bottomDock.addView(btnRedNext)
+
+        rootLayout.addView(topBar)
+        rootLayout.addView(webView)
+        rootLayout.addView(bottomDock)
+
+        setContentView(rootLayout)
+
+        updateTopBar()
+
+        // Load WinPesa
+        webView.loadUrl("https://winpesa.ng/")
+    }
+
+    private fun updateTopBar() {
+        val total = DataStore.numbers.size
+        val curNum = if (DataStore.currentIndex < total) DataStore.numbers[DataStore.currentIndex] else "None"
+        val idx = DataStore.currentIndex + 1
+        tvAccInfo.text = "Acc #$idx/$total [${DataStore.speedMultiplier}x]:\n$curNum"
+    }
+
+    /**
+     * RED 4.NEXT: Wipes all cookies, clears cache, and loads fresh Winpesa page for next account!
+     */
+    fun wipeCacheAndAdvanceToNext(onComplete: (() -> Unit)? = null) {
+        // 1. Check if "already taken" error is on screen before wiping
+        webView.evaluateJavascript(
+            "(function() { var t = (document.body.innerText || '').toLowerCase(); return t.includes('already taken') || t.includes('already exist'); })();"
+        ) { result ->
+            if (result == "true" && DataStore.currentIndex < DataStore.numbers.size) {
+                val num = DataStore.numbers[DataStore.currentIndex]
+                DataStore.addTakenNumber(this, "Acc #${DataStore.currentIndex + 1}: $num (Already taken)")
+                Toast.makeText(this, "⚠️ Number $num logged as Already Taken!", Toast.LENGTH_SHORT).show()
+            }
+
+            // 2. Wipe everything clean
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+            WebStorage.getInstance().deleteAllData()
+            webView.clearCache(true)
+            webView.clearHistory()
+
+            // 3. Advance to next account
+            DataStore.currentIndex++
+            updateTopBar()
+
+            // 4. Reload Winpesa clean
+            webView.loadUrl("https://winpesa.ng/")
+
+            onComplete?.invoke()
+        }
+    }
+
+    /**
+     * FULL AUTO-REGISTRATION SEQUENCE:
+     * 1. Tap Register -> wait 1.2s
+     * 2. Paste 10-digit number and password
+     * 3. Tap Yellow NEXT -> wait 2s
+     * 4. Wipe cache & load next account!
+     */
+    private fun toggleAuto() {
+        if (!isAutoRunning) {
+            if (DataStore.numbers.isEmpty()) {
+                Toast.makeText(this, "Tap ⚙ DATA to import numbers first!", Toast.LENGTH_LONG).show()
+                showSettingsDialog()
+                return
+            }
+            if (DataStore.singlePassword.isEmpty()) {
+                Toast.makeText(this, "Tap ⚙ DATA to set password first!", Toast.LENGTH_LONG).show()
+                showSettingsDialog()
+                return
+            }
+
+            isAutoRunning = true
+            btnAuto.text = "⏸ PAUSE"
+            btnAuto.setBackgroundColor(Color.parseColor("#E67E22"))
+            runAutoCycle()
+        } else {
+            isAutoRunning = false
+            btnAuto.text = "▶ AUTO"
+            btnAuto.setBackgroundColor(Color.parseColor("#28A745"))
+            autoHandler.removeCallbacksAndMessages(null)
+            Toast.makeText(this, "Paused.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun runAutoCycle() {
+        if (!isAutoRunning) return
+
+        if (DataStore.currentIndex >= DataStore.numbers.size) {
+            Toast.makeText(this, "All accounts completed!", Toast.LENGTH_LONG).show()
+            toggleAuto()
+            return
+        }
+
+        val currentNum = DataStore.formatTo10Digits(DataStore.numbers[DataStore.currentIndex])
+        val pass = DataStore.singlePassword
+
+        updateTopBar()
+
+        // STEP 1: Tap REGISTER via JavaScript
+        webView.evaluateJavascript("""
+            (function() {
+                var items = document.querySelectorAll('a, button, div, span');
+                for (var i = 0; i < items.length; i++) {
+                    var t = (items[i].innerText || '').trim();
+                    if (t === 'REGISTER') {
+                        items[i].click();
+                        return true;
+                    }
+                }
+                return false;
+            })();
+        """.trimIndent(), null)
+
+        // Wait 1.2s for registration form to open
+        autoHandler.postDelayed({
+            if (!isAutoRunning) return@postDelayed
+
+            // STEP 2: Paste Phone & Password via direct DOM insertion (Triggers events)
+            val fillJs = """
+                (function() {
+                    var inputs = document.querySelectorAll('input');
+                    var phone = null;
+                    var pwd = null;
+                    for (var i = 0; i < inputs.length; i++) {
+                        var ph = (inputs[i].placeholder || '') + (inputs[i].getAttribute('type') || '');
+                        if (!phone && (ph.includes('Phone') || inputs[i].type === 'tel' || inputs[i].type === 'number')) {
+                            phone = inputs[i];
+                        } else if (!pwd && (inputs[i].type === 'password' || ph.includes('Password'))) {
+                            pwd = inputs[i];
+                        }
+                    }
+                    if (!phone && inputs.length >= 1) phone = inputs[0];
+                    if (!pwd && inputs.length >= 2) pwd = inputs[1];
+
+                    if (phone && pwd) {
+                        phone.value = '$currentNum';
+                        phone.dispatchEvent(new Event('input', { bubbles: true }));
+                        phone.dispatchEvent(new Event('change', { bubbles: true }));
+
+                        pwd.value = '$pass';
+                        pwd.dispatchEvent(new Event('input', { bubbles: true }));
+                        pwd.dispatchEvent(new Event('change', { bubbles: true }));
+                        return true;
+                    }
+                    return false;
+                })();
+            """.trimIndent()
+
+            webView.evaluateJavascript(fillJs, null)
+
+            // Wait 500ms
+            autoHandler.postDelayed({
+                if (!isAutoRunning) return@postDelayed
+
+                // STEP 3: Tap Yellow NEXT via direct DOM click
+                webView.evaluateJavascript("""
+                    (function() {
+                        var buttons = document.querySelectorAll('button, div, a');
+                        for (var i = 0; i < buttons.length; i++) {
+                            var t = (buttons[i].innerText || '').trim();
+                            if (t === 'NEXT') {
+                                buttons[i].click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    })();
+                """.trimIndent(), null)
+
+                // Wait 2.0s for submission, check for "Phone already taken", then wipe!
+                autoHandler.postDelayed({
+                    if (!isAutoRunning) return@postDelayed
+
+                    // STEP 4: Wipe cache, clear cookies, advance, reload
+                    wipeCacheAndAdvanceToNext {
+                        // Wait 2 seconds for fresh clean page, then repeat!
+                        autoHandler.postDelayed({
+                            if (isAutoRunning) runAutoCycle()
+                        }, DataStore.getDelay(2000))
+                    }
+
+                }, DataStore.getDelay(2000))
+
+            }, DataStore.getDelay(500))
+
+        }, DataStore.getDelay(1200))
+    }
+
+    // ================= SETTINGS & DATA DIALOG =================
+    private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(35, 25, 35, 25)
+        }
+        scroll.addView(layout)
+
+        val tvTitle = TextView(this).apply {
+            text = "Bot Settings & Data"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 15)
+        }
+
+        val tvPassLabel = TextView(this).apply {
+            text = "Single Password (for all numbers):"
+            setTextColor(Color.LTGRAY)
+        }
+        val etPass = EditText(this).apply {
+            setText(DataStore.singlePassword)
+            hint = "Enter password"
+            setBackgroundColor(Color.parseColor("#222222"))
+            setTextColor(Color.WHITE)
+            setPadding(20, 20, 20, 20)
+        }
+
+        val tvJumpLabel = TextView(this).apply {
+            text = "Start from number # (Current: ${DataStore.currentIndex + 1}):"
+            setTextColor(Color.parseColor("#FFCC00"))
+            setPadding(0, 15, 0, 5)
+        }
+        val etJump = EditText(this).apply {
+            setText((DataStore.currentIndex + 1).toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setBackgroundColor(Color.parseColor("#222222"))
+            setTextColor(Color.WHITE)
+            setPadding(20, 20, 20, 20)
+        }
+
+        val tvSpeed = TextView(this).apply {
+            text = "⚡ Speed: ${String.format("%.1fx", DataStore.speedMultiplier)}"
+            setTextColor(Color.parseColor("#00FFCC"))
+            setPadding(0, 15, 0, 5)
+        }
+        val sbSpeed = SeekBar(this).apply {
             max = 99
-            progress = ((savedSpeed * 10f) - 1f).toInt().coerceIn(0, 99)
+            progress = ((DataStore.speedMultiplier * 10f) - 1f).toInt().coerceIn(0, 99)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
                     val spd = (prog + 1) / 10f
-                    val mode = when {
-                        spd < 1.0f -> "Slow"
-                        spd == 1.0f -> "Normal"
-                        spd < 4.0f -> "Fast"
-                        else -> "TURBO ⚡"
-                    }
-                    tvSpeedLabel.text = "⚡ Speed: ${String.format("%.1fx", spd)} ($mode)"
+                    tvSpeed.text = "⚡ Speed: ${String.format("%.1fx", spd)}"
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
 
-        val tvPassLabel = TextView(this).apply {
-            text = "Single Password (for all numbers):"
-            setTextColor(Color.LTGRAY)
-            setPadding(0, 20, 0, 5)
-        }
-        etPassword = EditText(this).apply {
-            hint = "Enter password"
-            setText(prefs.getString("saved_pass", ""))
-            setPadding(20, 20, 20, 20)
-            setBackgroundColor(Color.parseColor("#222222"))
-            setTextColor(Color.WHITE)
-        }
-
-        val tvJumpLabel = TextView(this).apply {
-            text = "Start from number # (Skip already done):"
-            setTextColor(Color.parseColor("#FFCC00"))
-            setPadding(0, 20, 0, 5)
-        }
-        etStartIndex = EditText(this).apply {
-            hint = "e.g., 1 (or 110 to start from #110)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(prefs.getInt("saved_start_index", 1).toString())
-            setPadding(20, 20, 20, 20)
-            setBackgroundColor(Color.parseColor("#222222"))
-            setTextColor(Color.WHITE)
-        }
-
-        tvFileStatus = TextView(this).apply {
-            text = if (DataStore.numbers.isNotEmpty()) "📁 Storage: ${DataStore.numbers.size} numbers ready (10 digits)" else "No file imported yet"
-            setTextColor(if (DataStore.numbers.isNotEmpty()) Color.parseColor("#00FFCC") else Color.GRAY)
-            textSize = 14f
-            setPadding(0, 15, 0, 5)
-        }
-
-        val btnPickFile = Button(this).apply {
-            text = "📁 Import Numbers From .txt File"
+        val btnPick = Button(this).apply {
+            text = "📁 Import Numbers .txt (${DataStore.numbers.size} loaded)"
             setBackgroundColor(Color.parseColor("#334455"))
             setTextColor(Color.WHITE)
             setOnClickListener {
@@ -199,58 +503,57 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val btnStart = Button(this).apply {
-            text = "▶ START FLOATING BOT"
-            setBackgroundColor(Color.parseColor("#28A745"))
+        val btnTaken = Button(this).apply {
+            text = "⚠️ View Taken Numbers (${DataStore.takenNumbers.size})"
+            setBackgroundColor(Color.parseColor("#C0392B"))
             setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(0, 25, 0, 25)
             setOnClickListener {
-                val pass = etPassword.text.toString().trim()
-                if (pass.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Please enter a password!", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-
-                if (DataStore.numbers.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Please import a .txt file first!", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-
-                val startNum = etStartIndex.text.toString().toIntOrNull() ?: 1
-                val targetIndex = (startNum - 1).coerceIn(0, DataStore.numbers.size - 1)
-                val speed = (sbSpeed.progress + 1) / 10f
-
-                prefs.edit()
-                    .putString("saved_pass", pass)
-                    .putInt("saved_start_index", startNum)
-                    .putFloat("saved_speed", speed)
-                    .apply()
-
-                DataStore.singlePassword = pass
-                DataStore.currentIndex = targetIndex
-                DataStore.speedMultiplier = speed
-
-                startService(Intent(this@MainActivity, FloatingWidgetService::class.java))
-                finish()
+                val list = DataStore.loadTakenNumbers(this@MainActivity)
+                val msg = if (list.isEmpty()) "No taken numbers yet." else list.joinToString("\n")
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Already Taken Numbers (${list.size})")
+                    .setMessage(msg)
+                    .setPositiveButton("OK", null)
+                    .setNegativeButton("Clear") { _, _ ->
+                        DataStore.clearTakenNumbers(this@MainActivity)
+                        text = "⚠️ View Taken Numbers (0)"
+                    }.show()
             }
         }
 
         layout.addView(tvTitle)
-        layout.addView(btnOverlay)
-        layout.addView(btnAccess)
-        layout.addView(tvSpeedLabel)
-        layout.addView(sbSpeed)
         layout.addView(tvPassLabel)
-        layout.addView(etPassword)
+        layout.addView(etPass)
         layout.addView(tvJumpLabel)
-        layout.addView(etStartIndex)
-        layout.addView(tvFileStatus)
-        layout.addView(btnPickFile)
-        layout.addView(View(this).apply { minimumHeight = 25 })
-        layout.addView(btnStart)
+        layout.addView(etJump)
+        layout.addView(tvSpeed)
+        layout.addView(sbSpeed)
+        layout.addView(btnPick)
+        layout.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 15) })
+        layout.addView(btnTaken)
 
-        setContentView(rootScroll)
+        AlertDialog.Builder(this)
+            .setView(scroll)
+            .setPositiveButton("Save & Apply") { _, _ ->
+                val p = etPass.text.toString().trim()
+                val j = (etJump.text.toString().toIntOrNull() ?: 1)
+                val spd = (sbSpeed.progress + 1) / 10f
+
+                DataStore.singlePassword = p
+                DataStore.currentIndex = (j - 1).coerceIn(0, (DataStore.numbers.size - 1).coerceAtLeast(0))
+                DataStore.speedMultiplier = spd
+
+                getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE).edit()
+                    .putString("saved_pass", p)
+                    .putInt("saved_start_index", j)
+                    .putFloat("saved_speed", spd)
+                    .apply()
+
+                updateTopBar()
+                Toast.makeText(this, "Settings applied!", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -265,12 +568,10 @@ class MainActivity : AppCompatActivity() {
                             if (clean.isNotEmpty()) list.add(clean)
                         }
                     }
-
                     if (list.isNotEmpty()) {
                         DataStore.saveNumbersToFile(this, list)
-                        tvFileStatus.text = "✅ Loaded ${list.size} numbers (10 digits each)!"
-                        tvFileStatus.setTextColor(Color.parseColor("#00FFCC"))
-                        Toast.makeText(this, "Imported ${list.size} numbers successfully!", Toast.LENGTH_LONG).show()
+                        updateTopBar()
+                        Toast.makeText(this, "Loaded ${list.size} numbers!", Toast.LENGTH_LONG).show()
                     }
                 } catch (e: Exception) {
                     Toast.makeText(this, "Failed to read file", Toast.LENGTH_SHORT).show()
@@ -278,401 +579,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-}
-
-// ================= 2. AUTO-PASTE & TAP ENGINE =================
-class AutoPasteService : AccessibilityService() {
-    companion object { var instance: AutoPasteService? = null }
-    override fun onServiceConnected() { super.onServiceConnected(); instance = this }
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
-
-    fun tapCoordinates(x: Float, y: Float): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0, 150)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            return dispatchGesture(gesture, null, null)
-        }
-        return false
-    }
-
-    fun tapNodeDirect(node: AccessibilityNodeInfo): Boolean {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (rect.width() > 0 && rect.height() > 0) {
-            tapCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-        }
-        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        var p = node.parent
-        for (i in 0..3) {
-            if (p != null) {
-                p.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                p = p.parent
-            } else break
-        }
-        return true
-    }
-
-    fun areInputBoxesOpen(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val fields = mutableListOf<AccessibilityNodeInfo>()
-        findInputs(root, fields)
-        return fields.size >= 2
-    }
-
-    /**
-     * STEP 1: Tap REGISTER (Top yellow text beside LOGIN)
-     */
-    fun tapRegister(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val screenHeight = resources.displayMetrics.heightPixels
-        val topLimit = (screenHeight * 0.35).toInt()
-
-        val allNodes = mutableListOf<AccessibilityNodeInfo>()
-        findAllNodes(root, allNodes)
-
-        // 1. Direct search for text "REGISTER" at top
-        for (node in allNodes) {
-            val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
-            if (text.equals("REGISTER", ignoreCase = true) || text.contains("REGISTER", ignoreCase = true)) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.top <= topLimit && r.bottom > 0) {
-                    tapNodeDirect(node)
-                    return true
-                }
-            }
-        }
-
-        // 2. Fallback: Find "LOGIN" at the top and tap directly to its right
-        for (node in allNodes) {
-            val text = (node.text?.toString() ?: "").trim()
-            if (text.equals("LOGIN", ignoreCase = true)) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.top <= topLimit && r.bottom > 0) {
-                    val regX = r.right + (r.width() * 0.9f)
-                    val regY = r.centerY().toFloat()
-                    tapCoordinates(regX, regY)
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    /**
-     * STEP 2: Paste 10-digit number into Phone and password into Password
-     */
-    fun fillCredentials(number: String, pass: String): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val fields = mutableListOf<AccessibilityNodeInfo>()
-        findInputs(root, fields)
-
-        if (fields.size < 2) return false
-
-        setText(fields[0], DataStore.formatTo10Digits(number))
-        setText(fields[1], pass)
-        return true
-    }
-
-    /**
-     * STEP 3: Tap Yellow NEXT (Must be above bottom dock: top < 85% screen height)
-     */
-    fun tapYellowNext(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val screenHeight = resources.displayMetrics.heightPixels
-        val screenWidth = resources.displayMetrics.widthPixels
-        val allNodes = mutableListOf<AccessibilityNodeInfo>()
-        findAllNodes(root, allNodes)
-
-        for (node in allNodes) {
-            val t = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
-            if (t.equals("NEXT", ignoreCase = true) && !t.contains("4.")) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                // Yellow NEXT sits inside the form (top < 85% of screen)
-                if (r.top < screenHeight * 0.85 && r.top > screenHeight * 0.30) {
-                    tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
-                    tapCoordinates(screenWidth * 0.5f, r.centerY().toFloat())
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    /**
-     * STEP 4: Tap Red 4.NEXT (At the very bottom right dock)
-     */
-    fun tapRedNext(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val screenHeight = resources.displayMetrics.heightPixels
-        val screenWidth = resources.displayMetrics.widthPixels
-
-        val allNodes = mutableListOf<AccessibilityNodeInfo>()
-        findAllNodes(root, allNodes)
-
-        // 1. Search for node with "4.NEXT" or "4." in bottom dock
-        for (node in allNodes) {
-            val t = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
-            if (t.contains("4.NEXT", ignoreCase = true) || t.contains("4.", ignoreCase = true)) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.top >= screenHeight * 0.80 && r.left >= screenWidth * 0.50) {
-                    tapNodeDirect(node)
-                    return true
-                }
-            }
-        }
-
-        // 2. Direct coordinate fallback: Exact center of 4th red button in bottom dock
-        val redX = screenWidth * 0.875f
-        val redY = screenHeight * 0.965f
-        tapCoordinates(redX, redY)
-        return true
-    }
-
-    private fun findInputs(node: AccessibilityNodeInfo?, list: MutableList<AccessibilityNodeInfo>) {
-        if (node == null) return
-        if (node.isEditable) list.add(node)
-        for (i in 0 until node.childCount) findInputs(node.getChild(i), list)
-    }
-
-    private fun findAllNodes(node: AccessibilityNodeInfo?, list: MutableList<AccessibilityNodeInfo>) {
-        if (node == null) return
-        list.add(node)
-        for (i in 0 until node.childCount) findAllNodes(node.getChild(i), list)
-    }
-
-    private fun setText(node: AccessibilityNodeInfo, text: String) {
-        val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-    }
-}
-
-// ================= 3. COMPACT FLOATING WIDGET =================
-enum class StepState {
-    STEP_1_TAP_REGISTER,
-    STEP_2_PASTE_CREDENTIALS,
-    STEP_3_TAP_YELLOW_NEXT,
-    STEP_4_TAP_RED_NEXT
-}
-
-class FloatingWidgetService : Service() {
-    private lateinit var wm: WindowManager
-    private lateinit var floatView: LinearLayout
-    private lateinit var btnPlay: Button
-    private lateinit var tvStatus: TextView
-
-    private var isPlaying = false
-    private var currentState = StepState.STEP_1_TAP_REGISTER
-    private val loopHandler = Handler(Looper.getMainLooper())
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = 80
-            y = 250
-        }
-
-        floatView = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(12, 8, 14, 8)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE1A1A24"))
-                cornerRadius = 40f
-                setStroke(2, Color.parseColor("#445577"))
-            }
-        }
-
-        val tvDragGrip = TextView(this).apply {
-            text = "⠿"
-            textSize = 18f
-            setTextColor(Color.parseColor("#8899AA"))
-            setPadding(8, 0, 8, 0)
-        }
-
-        val total = DataStore.numbers.size
-        tvStatus = TextView(this).apply {
-            text = "[${DataStore.currentIndex + 1}/$total]"
-            setTextColor(Color.parseColor("#00E5FF"))
-            textSize = 12f
-            setPadding(4, 0, 10, 0)
-        }
-
-        btnPlay = Button(this).apply {
-            text = "▶ PLAY"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#28A745"))
-            setPadding(14, 4, 14, 4)
-            minHeight = 0
-            minimumHeight = 0
-        }
-
-        val btnClose = Button(this).apply {
-            text = "✕"
-            textSize = 11f
-            setTextColor(Color.LTGRAY)
-            setBackgroundColor(Color.TRANSPARENT)
-            setPadding(10, 4, 6, 4)
-            minHeight = 0
-            minimumHeight = 0
-        }
-
-        btnPlay.setOnClickListener {
-            if (!isPlaying) {
-                isPlaying = true
-                currentState = StepState.STEP_1_TAP_REGISTER
-                btnPlay.text = "⏸ PAUSE"
-                btnPlay.setBackgroundColor(Color.parseColor("#E67E22"))
-                runVerifiedSequence()
-            } else {
-                stopAutoLoop("Paused")
-            }
-        }
-
-        btnClose.setOnClickListener {
-            stopAutoLoop("Stopped")
-            stopSelf()
-        }
-
-        floatView.addView(tvDragGrip)
-        floatView.addView(tvStatus)
-        floatView.addView(btnPlay)
-        floatView.addView(btnClose)
-
-        var ix = 0; var iy = 0; var tx = 0f; var ty = 0f
-        val dragListener = View.OnTouchListener { _, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    ix = params.x; iy = params.y
-                    tx = event.rawX; ty = event.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    params.x = ix + (event.rawX - tx).toInt()
-                    params.y = iy + (event.rawY - ty).toInt()
-                    wm.updateViewLayout(floatView, params)
-                    true
-                }
-                else -> false
-            }
-        }
-        tvDragGrip.setOnTouchListener(dragListener)
-
-        wm.addView(floatView, params)
-    }
-
-    /**
-     * Complete Unblocked Sequence:
-     * 1. Tap REGISTER (or skips to paste if boxes already open)
-     * 2. Pastes 10-digit number & password
-     * 3. Taps Yellow NEXT
-     * 4. Taps Red 4.NEXT immediately after!
-     * 5. Advances count, loops back to Step 1!
-     */
-    private fun runVerifiedSequence() {
-        if (!isPlaying) return
-
-        val total = DataStore.numbers.size
-        if (DataStore.currentIndex >= total) {
-            tvStatus.text = "All Done!"
-            stopAutoLoop("Finished")
-            return
-        }
-
-        val service = AutoPasteService.instance
-        if (service == null) {
-            tvStatus.text = "Enable Accessibility!"
-            stopAutoLoop("Error")
-            return
-        }
-
-        val currentNum = DataStore.numbers[DataStore.currentIndex]
-        val currentPass = DataStore.singlePassword
-        val numIndex = "[${DataStore.currentIndex + 1}/$total]"
-
-        when (currentState) {
-
-            // STEP 1: Tap REGISTER
-            StepState.STEP_1_TAP_REGISTER -> {
-                tvStatus.text = "$numIndex 1.Reg"
-
-                if (service.areInputBoxesOpen()) {
-                    currentState = StepState.STEP_2_PASTE_CREDENTIALS
-                    loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, 150)
-                    return
-                }
-
-                service.tapRegister()
-
-                loopHandler.postDelayed({
-                    if (service.areInputBoxesOpen()) {
-                        currentState = StepState.STEP_2_PASTE_CREDENTIALS
-                    }
-                    if (isPlaying) runVerifiedSequence()
-                }, DataStore.getStepDelay())
-            }
-
-            // STEP 2: Paste credentials (strictly 10 digits)
-            StepState.STEP_2_PASTE_CREDENTIALS -> {
-                tvStatus.text = "$numIndex 2.Paste"
-                val filled = service.fillCredentials(currentNum, currentPass)
-                if (filled) {
-                    currentState = StepState.STEP_3_TAP_YELLOW_NEXT
-                }
-                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay())
-            }
-
-            // STEP 3: Tap Yellow NEXT, then proceed directly to Red NEXT
-            StepState.STEP_3_TAP_YELLOW_NEXT -> {
-                tvStatus.text = "$numIndex 3.Yellow"
-                service.tapYellowNext()
-                currentState = StepState.STEP_4_TAP_RED_NEXT // Moves directly to Red Next!
-                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay())
-            }
-
-            // STEP 4: Tap Red 4.NEXT at the bottom right dock
-            StepState.STEP_4_TAP_RED_NEXT -> {
-                tvStatus.text = "$numIndex 4.Red"
-                val tapped = service.tapRedNext()
-                if (tapped) {
-                    DataStore.currentIndex++
-                    currentState = StepState.STEP_1_TAP_REGISTER // Repeat for next number!
-                }
-                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay() * 2)
-            }
-        }
-    }
-
-    private fun stopAutoLoop(statusMsg: String) {
-        isPlaying = false
-        btnPlay.text = "▶ PLAY"
-        btnPlay.setBackgroundColor(Color.parseColor("#28A745"))
-        if (statusMsg.isNotEmpty()) tvStatus.text = statusMsg
-    }
 
     override fun onDestroy() {
         super.onDestroy()
-        isPlaying = false
-        loopHandler.removeCallbacksAndMessages(null)
-        if (::floatView.isInitialized) wm.removeView(floatView)
+        autoHandler.removeCallbacksAndMessages(null)
     }
 }
