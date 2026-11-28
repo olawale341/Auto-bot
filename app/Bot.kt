@@ -5,7 +5,6 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +20,7 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -36,12 +36,8 @@ object DataStore {
     var singlePassword = ""
     var currentIndex = 0
     var speedMultiplier: Float = 1.0f
+    var dataSaverEnabled: Boolean = false
     val takenNumbers = mutableListOf<String>()
-
-    fun getDelay(baseMs: Long): Long {
-        val speed = speedMultiplier.coerceIn(0.1f, 10.0f)
-        return (baseMs / speed).toLong().coerceIn(100L, 5000L)
-    }
 
     fun formatTo10Digits(raw: String): String {
         var s = raw.filter { it.isDigit() }
@@ -107,10 +103,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Load saved state
         val prefs = getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE)
         DataStore.singlePassword = prefs.getString("saved_pass", "") ?: ""
         DataStore.speedMultiplier = prefs.getFloat("saved_speed", 1.0f)
+        DataStore.dataSaverEnabled = prefs.getBoolean("saved_data_saver", false)
         DataStore.currentIndex = (prefs.getInt("saved_start_index", 1) - 1).coerceAtLeast(0)
 
         val savedList = DataStore.loadNumbersFromFile(this)
@@ -122,13 +118,12 @@ class MainActivity : AppCompatActivity() {
         DataStore.takenNumbers.clear()
         DataStore.takenNumbers.addAll(DataStore.loadTakenNumbers(this))
 
-        // Create Full App Layout (Top Bar + WebView + Bottom Dock)
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
         }
 
-        // 1. TOP STATUS BAR (Acc #, Auto Button, Data Button)
+        // 1. TOP STATUS BAR
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -185,19 +180,16 @@ class MainActivity : AppCompatActivity() {
                 loadWithOverviewMode = true
                 cacheMode = WebSettings.LOAD_NO_CACHE
                 userAgentString = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+                blockNetworkImage = DataStore.dataSaverEnabled
+                loadsImagesAutomatically = !DataStore.dataSaverEnabled
             }
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                }
-            }
+            webViewClient = WebViewClient()
             webChromeClient = WebChromeClient()
         }
 
-        // 3. BOTTOM CONTROL DOCK (1.LOGIN | 2.MAHARA | 3.BET | 4.NEXT)
+        // 3. BOTTOM CONTROL DOCK
         val bottomDock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 0)
             setBackgroundColor(Color.parseColor("#090A0D"))
         }
 
@@ -207,9 +199,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#007BFF"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                webView.loadUrl("https://winpesa.ng/login")
-            }
+            setOnClickListener { webView.loadUrl("https://winpesa.ng/login") }
         }
 
         val btnOrangeMahara = Button(this).apply {
@@ -228,16 +218,13 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        // RED 4.NEXT: Clears cache, wipes session, advances index, and reloads!
         btnRedNext = Button(this).apply {
             text = "4.NEXT"
             textSize = 11f
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.parseColor("#DC3545"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                wipeCacheAndAdvanceToNext()
-            }
+            setOnClickListener { wipeCacheAndAdvanceToNext() }
         }
 
         bottomDock.addView(btnBlueLogin)
@@ -252,57 +239,46 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootLayout)
 
         updateTopBar()
-
-        // Load WinPesa
         webView.loadUrl("https://winpesa.ng/")
     }
 
-    private fun updateTopBar() {
+    private fun updateTopBar(customStatus: String? = null) {
         val total = DataStore.numbers.size
         val curNum = if (DataStore.currentIndex < total) DataStore.numbers[DataStore.currentIndex] else "None"
         val idx = DataStore.currentIndex + 1
-        tvAccInfo.text = "Acc #$idx/$total [${DataStore.speedMultiplier}x]:\n$curNum"
+        val statusText = customStatus ?: curNum
+        tvAccInfo.text = "Acc #$idx/$total [${DataStore.speedMultiplier}x]:\n$statusText"
     }
 
-    /**
-     * RED 4.NEXT: Wipes all cookies, clears cache, and loads fresh Winpesa page for next account!
-     */
+    fun applyDataSaver() {
+        webView.settings.blockNetworkImage = DataStore.dataSaverEnabled
+        webView.settings.loadsImagesAutomatically = !DataStore.dataSaverEnabled
+    }
+
     fun wipeCacheAndAdvanceToNext(onComplete: (() -> Unit)? = null) {
-        // 1. Check if "already taken" error is on screen before wiping
         webView.evaluateJavascript(
             "(function() { var t = (document.body.innerText || '').toLowerCase(); return t.includes('already taken') || t.includes('already exist'); })();"
         ) { result ->
             if (result == "true" && DataStore.currentIndex < DataStore.numbers.size) {
                 val num = DataStore.numbers[DataStore.currentIndex]
                 DataStore.addTakenNumber(this, "Acc #${DataStore.currentIndex + 1}: $num (Already taken)")
-                Toast.makeText(this, "⚠️ Number $num logged as Already Taken!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "⚠️ $num logged as Already Taken!", Toast.LENGTH_SHORT).show()
             }
 
-            // 2. Wipe everything clean
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
             WebStorage.getInstance().deleteAllData()
             webView.clearCache(true)
             webView.clearHistory()
 
-            // 3. Advance to next account
             DataStore.currentIndex++
             updateTopBar()
 
-            // 4. Reload Winpesa clean
             webView.loadUrl("https://winpesa.ng/")
-
             onComplete?.invoke()
         }
     }
 
-    /**
-     * FULL AUTO-REGISTRATION SEQUENCE:
-     * 1. Tap Register -> wait 1.2s
-     * 2. Paste 10-digit number and password
-     * 3. Tap Yellow NEXT -> wait 2s
-     * 4. Wipe cache & load next account!
-     */
     private fun toggleAuto() {
         if (!isAutoRunning) {
             if (DataStore.numbers.isEmpty()) {
@@ -319,7 +295,7 @@ class MainActivity : AppCompatActivity() {
             isAutoRunning = true
             btnAuto.text = "⏸ PAUSE"
             btnAuto.setBackgroundColor(Color.parseColor("#E67E22"))
-            runAutoCycle()
+            runSmartVerifiedCycle()
         } else {
             isAutoRunning = false
             btnAuto.text = "▶ AUTO"
@@ -329,7 +305,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun runAutoCycle() {
+    /**
+     * VERIFIED CYCLE WITH AUTOMATIC RE-PASTE ON FAILURE:
+     * Step 1: Open Register (skips if form is already open)
+     * Step 2: Pastes credentials and VERIFIES if inputs have text.
+     *         -> If empty, waits 3 seconds and re-pastes!
+     * Step 3: Taps Yellow NEXT only after verified.
+     * Step 4: Wipes with 4.NEXT and continues.
+     */
+    private fun runSmartVerifiedCycle() {
         if (!isAutoRunning) return
 
         if (DataStore.currentIndex >= DataStore.numbers.size) {
@@ -340,73 +324,26 @@ class MainActivity : AppCompatActivity() {
 
         val currentNum = DataStore.formatTo10Digits(DataStore.numbers[DataStore.currentIndex])
         val pass = DataStore.singlePassword
-
         updateTopBar()
 
-        // STEP 1: Tap REGISTER via JavaScript
+        // 1. Check if the registration form is already open
         webView.evaluateJavascript("""
             (function() {
-                var items = document.querySelectorAll('a, button, div, span');
-                for (var i = 0; i < items.length; i++) {
-                    var t = (items[i].innerText || '').trim();
-                    if (t === 'REGISTER') {
-                        items[i].click();
-                        return true;
-                    }
-                }
-                return false;
+                var inputs = document.querySelectorAll('input');
+                return inputs.length >= 2;
             })();
-        """.trimIndent(), null)
-
-        // Wait 1.2s for registration form to open
-        autoHandler.postDelayed({
-            if (!isAutoRunning) return@postDelayed
-
-            // STEP 2: Paste Phone & Password via direct DOM insertion (Triggers events)
-            val fillJs = """
-                (function() {
-                    var inputs = document.querySelectorAll('input');
-                    var phone = null;
-                    var pwd = null;
-                    for (var i = 0; i < inputs.length; i++) {
-                        var ph = (inputs[i].placeholder || '') + (inputs[i].getAttribute('type') || '');
-                        if (!phone && (ph.includes('Phone') || inputs[i].type === 'tel' || inputs[i].type === 'number')) {
-                            phone = inputs[i];
-                        } else if (!pwd && (inputs[i].type === 'password' || ph.includes('Password'))) {
-                            pwd = inputs[i];
-                        }
-                    }
-                    if (!phone && inputs.length >= 1) phone = inputs[0];
-                    if (!pwd && inputs.length >= 2) pwd = inputs[1];
-
-                    if (phone && pwd) {
-                        phone.value = '$currentNum';
-                        phone.dispatchEvent(new Event('input', { bubbles: true }));
-                        phone.dispatchEvent(new Event('change', { bubbles: true }));
-
-                        pwd.value = '$pass';
-                        pwd.dispatchEvent(new Event('input', { bubbles: true }));
-                        pwd.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
-                    }
-                    return false;
-                })();
-            """.trimIndent()
-
-            webView.evaluateJavascript(fillJs, null)
-
-            // Wait 500ms
-            autoHandler.postDelayed({
-                if (!isAutoRunning) return@postDelayed
-
-                // STEP 3: Tap Yellow NEXT via direct DOM click
+        """.trimIndent()) { isOpen ->
+            if (isOpen == "true") {
+                // Form is already open! Go straight to pasting
+                attemptPasteAndVerify(currentNum, pass)
+            } else {
+                // Tap REGISTER
                 webView.evaluateJavascript("""
                     (function() {
-                        var buttons = document.querySelectorAll('button, div, a');
-                        for (var i = 0; i < buttons.length; i++) {
-                            var t = (buttons[i].innerText || '').trim();
-                            if (t === 'NEXT') {
-                                buttons[i].click();
+                        var items = document.querySelectorAll('a, button, div, span');
+                        for (var i = 0; i < items.length; i++) {
+                            if ((items[i].innerText || '').trim() === 'REGISTER') {
+                                items[i].click();
                                 return true;
                             }
                         }
@@ -414,23 +351,147 @@ class MainActivity : AppCompatActivity() {
                     })();
                 """.trimIndent(), null)
 
-                // Wait 2.0s for submission, check for "Phone already taken", then wipe!
+                // Wait 2.0s for form to open, then paste
                 autoHandler.postDelayed({
-                    if (!isAutoRunning) return@postDelayed
+                    if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
+                }, 2000)
+            }
+        }
+    }
 
-                    // STEP 4: Wipe cache, clear cookies, advance, reload
-                    wipeCacheAndAdvanceToNext {
-                        // Wait 2 seconds for fresh clean page, then repeat!
-                        autoHandler.postDelayed({
-                            if (isAutoRunning) runAutoCycle()
-                        }, DataStore.getDelay(2000))
+    /**
+     * Pastes credentials and checks if they actually entered the boxes.
+     * If empty, waits 3 seconds and re-pastes!
+     */
+    private fun attemptPasteAndVerify(phoneNum: String, passStr: String) {
+        if (!isAutoRunning) return
+
+        val pasteScript = """
+            (function(pNum, pwd) {
+                // Ensure checkbox is checked
+                var cbs = document.querySelectorAll('input[type="checkbox"]');
+                cbs.forEach(function(cb) {
+                    if (!cb.checked) {
+                        cb.click();
+                        cb.checked = true;
                     }
+                });
 
-                }, DataStore.getDelay(2000))
+                var inputs = document.querySelectorAll('input');
+                var phone = null;
+                var pass = null;
 
-            }, DataStore.getDelay(500))
+                for (var i = 0; i < inputs.length; i++) {
+                    var ph = ((inputs[i].placeholder || '') + ' ' + (inputs[i].type || '') + ' ' + (inputs[i].name || '')).toLowerCase();
+                    if (!phone && (ph.includes('phone') || inputs[i].type === 'tel' || inputs[i].type === 'number')) {
+                        phone = inputs[i];
+                    } else if (!pass && (inputs[i].type === 'password' || ph.includes('pass'))) {
+                        pass = inputs[i];
+                    }
+                }
+                if (!phone && inputs.length >= 1) phone = inputs[0];
+                if (!pass && inputs.length >= 2) pass = inputs[1];
 
-        }, DataStore.getDelay(1200))
+                function setVal(el, val) {
+                    if (!el) return;
+                    el.focus();
+                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                    if (setter && setter.set) {
+                        setter.set.call(el, val);
+                    } else {
+                        el.value = val;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+
+                if (phone && pass) {
+                    setVal(phone, pNum);
+                    setVal(pass, pwd);
+                    return true;
+                }
+                return false;
+            })('$phoneNum', '$passStr');
+        """.trimIndent()
+
+        webView.evaluateJavascript(pasteScript, null)
+
+        // Wait 1.0s and verify if the boxes are actually filled
+        autoHandler.postDelayed({
+            if (!isAutoRunning) return@postDelayed
+
+            val checkFilledScript = """
+                (function() {
+                    var inputs = document.querySelectorAll('input');
+                    var phoneVal = '';
+                    var passVal = '';
+                    for (var i = 0; i < inputs.length; i++) {
+                        var ph = ((inputs[i].placeholder || '') + ' ' + (inputs[i].type || '')).toLowerCase();
+                        if (!phoneVal && (ph.includes('phone') || inputs[i].type === 'tel' || inputs[i].type === 'number')) {
+                            phoneVal = inputs[i].value || '';
+                        } else if (!passVal && (inputs[i].type === 'password' || ph.includes('pass'))) {
+                            passVal = inputs[i].value || '';
+                        }
+                    }
+                    if (!phoneVal && inputs.length >= 1) phoneVal = inputs[0].value || '';
+                    if (!passVal && inputs.length >= 2) passVal = inputs[1].value || '';
+
+                    return (phoneVal.length >= 10 && passVal.length >= 3);
+                })();
+            """.trimIndent()
+
+            webView.evaluateJavascript(checkFilledScript) { isFilled ->
+                if (isFilled == "true") {
+                    // Credentials verified inside the boxes! Proceed to Yellow NEXT
+                    proceedToYellowNext()
+                } else {
+                    // Boxes are still empty! Wait 3 seconds and re-paste
+                    updateTopBar("Empty! Retrying in 3s...")
+                    autoHandler.postDelayed({
+                        if (isAutoRunning) {
+                            updateTopBar()
+                            attemptPasteAndVerify(phoneNum, passStr)
+                        }
+                    }, 3000)
+                }
+            }
+
+        }, 1000)
+    }
+
+    private fun proceedToYellowNext() {
+        if (!isAutoRunning) return
+
+        // Tap Yellow NEXT
+        val clickYellowJs = """
+            (function() {
+                var buttons = document.querySelectorAll('button, div, a, input[type="submit"]');
+                for (var i = 0; i < buttons.length; i++) {
+                    var t = (buttons[i].innerText || buttons[i].value || '').trim();
+                    if (t === 'NEXT' || t === 'Next') {
+                        buttons[i].scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        buttons[i].click();
+                        return true;
+                    }
+                }
+                return false;
+            })();
+        """.trimIndent()
+
+        webView.evaluateJavascript(clickYellowJs, null)
+
+        // Wait 3.0s for submission to process & check for error
+        autoHandler.postDelayed({
+            if (!isAutoRunning) return@postDelayed
+
+            wipeCacheAndAdvanceToNext {
+                // Wait 3.0s for fresh page, then start next account
+                autoHandler.postDelayed({
+                    if (isAutoRunning) runSmartVerifiedCycle()
+                }, 3000)
+            }
+
+        }, 3000)
     }
 
     // ================= SETTINGS & DATA DIALOG =================
@@ -475,22 +536,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(20, 20, 20, 20)
         }
 
-        val tvSpeed = TextView(this).apply {
-            text = "⚡ Speed: ${String.format("%.1fx", DataStore.speedMultiplier)}"
+        val cbDataSaver = CheckBox(this).apply {
+            text = "📶 Data Saver (Block game pictures to save data)"
             setTextColor(Color.parseColor("#00FFCC"))
-            setPadding(0, 15, 0, 5)
-        }
-        val sbSpeed = SeekBar(this).apply {
-            max = 99
-            progress = ((DataStore.speedMultiplier * 10f) - 1f).toInt().coerceIn(0, 99)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
-                    val spd = (prog + 1) / 10f
-                    tvSpeed.text = "⚡ Speed: ${String.format("%.1fx", spd)}"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
+            isChecked = DataStore.dataSaverEnabled
+            setPadding(10, 25, 10, 20)
         }
 
         val btnPick = Button(this).apply {
@@ -526,8 +576,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(etPass)
         layout.addView(tvJumpLabel)
         layout.addView(etJump)
-        layout.addView(tvSpeed)
-        layout.addView(sbSpeed)
+        layout.addView(cbDataSaver)
         layout.addView(btnPick)
         layout.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 15) })
         layout.addView(btnTaken)
@@ -537,18 +586,19 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Save & Apply") { _, _ ->
                 val p = etPass.text.toString().trim()
                 val j = (etJump.text.toString().toIntOrNull() ?: 1)
-                val spd = (sbSpeed.progress + 1) / 10f
+                val isSaver = cbDataSaver.isChecked
 
                 DataStore.singlePassword = p
                 DataStore.currentIndex = (j - 1).coerceIn(0, (DataStore.numbers.size - 1).coerceAtLeast(0))
-                DataStore.speedMultiplier = spd
+                DataStore.dataSaverEnabled = isSaver
 
                 getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE).edit()
                     .putString("saved_pass", p)
                     .putInt("saved_start_index", j)
-                    .putFloat("saved_speed", spd)
+                    .putBoolean("saved_data_saver", isSaver)
                     .apply()
 
+                applyDataSaver()
                 updateTopBar()
                 Toast.makeText(this, "Settings applied!", Toast.LENGTH_SHORT).show()
             }
