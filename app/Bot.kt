@@ -9,8 +9,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -28,6 +30,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
 import java.io.File
 
 // ================= SHARED DATA =================
@@ -35,9 +38,14 @@ object DataStore {
     var numbers = mutableListOf<String>()
     var singlePassword = ""
     var currentIndex = 0
-    var speedMultiplier: Float = 1.0f
+    var speedMultiplier: Float = 1.0f // 0.5x to 10.0x
     var dataSaverEnabled: Boolean = false
     val failedNumbers = mutableListOf<String>()
+
+    fun getDelay(baseMs: Long): Long {
+        val speed = speedMultiplier.coerceIn(0.5f, 10.0f)
+        return (baseMs / speed).toLong().coerceIn(100L, 5000L)
+    }
 
     fun formatTo10Digits(raw: String): String {
         var s = raw.filter { it.isDigit() }
@@ -105,7 +113,7 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE)
         DataStore.singlePassword = prefs.getString("saved_pass", "") ?: ""
-        DataStore.speedMultiplier = prefs.getFloat("saved_speed", 1.0f)
+        DataStore.speedMultiplier = prefs.getFloat("saved_speed", 1.0f).coerceIn(0.5f, 10.0f)
         DataStore.dataSaverEnabled = prefs.getBoolean("saved_data_saver", false)
         DataStore.currentIndex = (prefs.getInt("saved_start_index", 1) - 1).coerceAtLeast(0)
 
@@ -256,6 +264,23 @@ class MainActivity : AppCompatActivity() {
         webView.settings.loadsImagesAutomatically = !DataStore.dataSaverEnabled
     }
 
+    /**
+     * Simulates real physical finger touch directly on WebView coordinates
+     */
+    fun simulateTapOnWebView(x: Float, y: Float) {
+        val downTime = SystemClock.uptimeMillis()
+        val eventTime = downTime + 100
+
+        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        val upEvent = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, x, y, 0)
+
+        webView.dispatchTouchEvent(downEvent)
+        webView.dispatchTouchEvent(upEvent)
+
+        downEvent.recycle()
+        upEvent.recycle()
+    }
+
     fun wipeCacheAndAdvanceToNext(onComplete: (() -> Unit)? = null) {
         webView.evaluateJavascript(
             "(function() { var t = (document.body.innerText || '').toLowerCase(); return t.includes('already taken') || t.includes('already exist') || (t.includes('phone') && t.includes('taken')); })();"
@@ -307,14 +332,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * VERIFIED CYCLE WITH AUTOMATIC 3-SECOND RE-PASTE:
-     * 1. Register screen opens -> waits 1 second.
-     * 2. Pastes credentials -> checks if boxes actually received text.
-     *    -> If empty, pauses 3 seconds and re-pastes!
-     * 3. Taps Yellow NEXT (Strictly ignores Terms link).
-     * 4. Wipes cache, logs failed numbers, and continues.
-     */
     private fun runSmartVerifiedCycle() {
         if (!isAutoRunning) return
 
@@ -336,10 +353,10 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()) { isOpen ->
             if (isOpen == "true") {
-                // Form is already on screen: wait 1 sec, then paste
+                // Form open: wait 1 sec, then paste
                 autoHandler.postDelayed({
                     if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
-                }, 1000)
+                }, DataStore.getDelay(1000))
             } else {
                 // Tap REGISTER
                 webView.evaluateJavascript("""
@@ -355,21 +372,21 @@ class MainActivity : AppCompatActivity() {
                     })();
                 """.trimIndent(), null)
 
-                // Wait 1.5s for form to appear, then wait 1s before pasting
+                // Wait 1.5s for form to open, then wait 1s before typing
                 autoHandler.postDelayed({
                     if (isAutoRunning) {
                         autoHandler.postDelayed({
                             if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
-                        }, 1000)
+                        }, DataStore.getDelay(1000))
                     }
-                }, 1500)
+                }, DataStore.getDelay(1500))
             }
         }
     }
 
     /**
-     * Injects Phone and Password, verifies they entered the box.
-     * If empty, waits 3 seconds and tries again!
+     * Uses execCommand + React/Vue ValueTracker.
+     * Prevents the input from resetting/disappearing!
      */
     private fun attemptPasteAndVerify(phoneNum: String, passStr: String) {
         if (!isAutoRunning) return
@@ -391,22 +408,33 @@ class MainActivity : AppCompatActivity() {
                 if (!phone && inputs.length >= 1) phone = inputs[0];
                 if (!pass && inputs.length >= 2) pass = inputs[1];
 
-                function setVal(el, val) {
+                function typeIntoReactVue(el, val) {
                     if (!el) return;
                     el.focus();
-                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
-                    if (setter && setter.set) {
-                        setter.set.call(el, val);
+                    try {
+                        el.setSelectionRange(0, el.value.length);
+                        document.execCommand('insertText', false, val);
+                    } catch(e) {}
+
+                    var tracker = el._valueTracker;
+                    if (tracker) {
+                        tracker.setValue('');
+                    }
+
+                    var nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (nativeSetter) {
+                        nativeSetter.call(el, val);
                     } else {
                         el.value = val;
                     }
+
                     el.dispatchEvent(new Event('input', { bubbles: true }));
                     el.dispatchEvent(new Event('change', { bubbles: true }));
                 }
 
                 if (phone && pass) {
-                    setVal(phone, pNum);
-                    setVal(pass, pwd);
+                    typeIntoReactVue(phone, pNum);
+                    typeIntoReactVue(pass, pwd);
                     return true;
                 }
                 return false;
@@ -415,7 +443,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript(pasteScript, null)
 
-        // Wait 800ms and verify if the boxes are full
+        // Wait 800ms and verify text stayed inside the boxes
         autoHandler.postDelayed({
             if (!isAutoRunning) return@postDelayed
 
@@ -441,12 +469,12 @@ class MainActivity : AppCompatActivity() {
 
             webView.evaluateJavascript(checkScript) { isFilled ->
                 if (isFilled == "true") {
-                    // Confirmed full! Wait 1.0s and tap Yellow NEXT
+                    // Confirmed filled! Move to Yellow NEXT
                     autoHandler.postDelayed({
                         if (isAutoRunning) proceedToYellowNext()
-                    }, 1000)
+                    }, DataStore.getDelay(1000))
                 } else {
-                    // Missed! Wait 3 seconds and re-paste
+                    // Missed! Wait 3s and re-paste
                     updateTopBar("Missed! Re-pasting in 3s...")
                     autoHandler.postDelayed({
                         if (isAutoRunning) {
@@ -461,63 +489,72 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Taps Yellow NEXT: Strictly targets the button and ignores Terms & Conditions links
+     * Taps Yellow NEXT using both DOM Click and Real Android Hardware Touch!
      */
     private fun proceedToYellowNext() {
         if (!isAutoRunning) return
 
-        val clickYellowJs = """
+        // 1. Get Yellow NEXT button bounds and trigger web click
+        val getBoundsAndClickJs = """
             (function() {
-                var candidates = document.querySelectorAll('button, div, a');
-                var nextBtn = null;
+                var all = document.querySelectorAll('button, div, span, a');
+                var target = null;
 
-                for (var i = 0; i < candidates.length; i++) {
-                    var el = candidates[i];
+                for (var i = 0; i < all.length; i++) {
+                    var el = all[i];
                     var t = (el.innerText || el.textContent || '').trim().toUpperCase();
-                    // Match exact "NEXT" only
                     if (t === 'NEXT') {
                         var html = el.outerHTML.toLowerCase();
-                        // Ignore any element containing terms or conditions
                         if (!html.includes('term') && !html.includes('condition')) {
-                            nextBtn = el;
-                            break;
+                            var rect = el.getBoundingClientRect();
+                            if (rect.width > 40 && rect.height > 20) {
+                                target = el;
+                                break;
+                            }
                         }
                     }
                 }
 
-                if (nextBtn) {
-                    var target = nextBtn;
-                    if (target.parentElement && (target.parentElement.tagName === 'BUTTON' || target.parentElement.getAttribute('role') === 'button')) {
-                        target = target.parentElement;
-                    }
+                if (target) {
                     target.scrollIntoView({ behavior: 'instant', block: 'center' });
                     target.focus();
-
-                    // Send complete touch + click sequence
-                    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-                    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-                    target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
                     target.click();
-                    return true;
+
+                    var r = target.getBoundingClientRect();
+                    return JSON.stringify({
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2
+                    });
                 }
-                return false;
+                return "";
             })();
         """.trimIndent()
 
-        webView.evaluateJavascript(clickYellowJs, null)
+        webView.evaluateJavascript(getBoundsAndClickJs) { jsonStr ->
+            // 2. Dispatch real Android hardware touch on the exact pixel coordinates
+            try {
+                val cleanJson = jsonStr.replace("\\", "").trim('"')
+                if (cleanJson.isNotEmpty()) {
+                    val obj = JSONObject(cleanJson)
+                    val density = resources.displayMetrics.density
+                    val clickX = obj.getDouble("x").toFloat() * density
+                    val clickY = obj.getDouble("y").toFloat() * density
+                    simulateTapOnWebView(clickX, clickY)
+                }
+            } catch (e: Exception) {}
 
-        // Wait 3.0s for submission, check for error, then wipe
-        autoHandler.postDelayed({
-            if (!isAutoRunning) return@postDelayed
+            // Wait 3.0s for submission, check for error, then wipe
+            autoHandler.postDelayed({
+                if (!isAutoRunning) return@postDelayed
 
-            wipeCacheAndAdvanceToNext {
-                // Wait 2.5s for fresh clean page, then repeat
-                autoHandler.postDelayed({
-                    if (isAutoRunning) runSmartVerifiedCycle()
-                }, 2500)
-            }
+                wipeCacheAndAdvanceToNext {
+                    autoHandler.postDelayed({
+                        if (isAutoRunning) runSmartVerifiedCycle()
+                    }, DataStore.getDelay(2500))
+                }
 
-        }, 3000)
+            }, DataStore.getDelay(3000))
+        }
     }
 
     // ================= SETTINGS & DATA DIALOG =================
@@ -562,6 +599,26 @@ class MainActivity : AppCompatActivity() {
             setPadding(20, 20, 20, 20)
         }
 
+        // Turbo Speed from 0.5x Upward
+        val tvSpeed = TextView(this).apply {
+            text = "⚡ Speed: ${String.format("%.1fx", DataStore.speedMultiplier)}"
+            setTextColor(Color.parseColor("#00FFCC"))
+            setPadding(0, 15, 0, 5)
+        }
+        val sbSpeed = SeekBar(this).apply {
+            max = 95 // 0.5x to 10.0x
+            val cur = ((DataStore.speedMultiplier - 0.5f) * 10f).toInt().coerceIn(0, 95)
+            progress = cur
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
+                    val spd = 0.5f + (prog / 10f)
+                    tvSpeed.text = "⚡ Speed: ${String.format("%.1fx", spd)}"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
         val cbDataSaver = CheckBox(this).apply {
             text = "📶 Data Saver (Block game pictures to save data)"
             setTextColor(Color.parseColor("#00FFCC"))
@@ -598,7 +655,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Re-Run Failed Numbers Button
         val btnReRun = Button(this).apply {
             text = "🔄 Re-Run Failed Numbers"
             setBackgroundColor(Color.parseColor("#E67E22"))
@@ -633,6 +689,8 @@ class MainActivity : AppCompatActivity() {
         layout.addView(etPass)
         layout.addView(tvJumpLabel)
         layout.addView(etJump)
+        layout.addView(tvSpeed)
+        layout.addView(sbSpeed)
         layout.addView(cbDataSaver)
         layout.addView(btnPick)
         layout.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 15) })
@@ -645,15 +703,18 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Save & Apply") { _, _ ->
                 val p = etPass.text.toString().trim()
                 val j = (etJump.text.toString().toIntOrNull() ?: 1)
+                val spd = 0.5f + (sbSpeed.progress / 10f)
                 val isSaver = cbDataSaver.isChecked
 
                 DataStore.singlePassword = p
                 DataStore.currentIndex = (j - 1).coerceIn(0, (DataStore.numbers.size - 1).coerceAtLeast(0))
+                DataStore.speedMultiplier = spd
                 DataStore.dataSaverEnabled = isSaver
 
                 getSharedPreferences("autobot_prefs", Context.MODE_PRIVATE).edit()
                     .putString("saved_pass", p)
                     .putInt("saved_start_index", j)
+                    .putFloat("saved_speed", spd)
                     .putBoolean("saved_data_saver", isSaver)
                     .apply()
 
