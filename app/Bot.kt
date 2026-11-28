@@ -44,9 +44,9 @@ object DataStore {
     var speedMultiplier: Float = 1.0f
     val takenNumbers = mutableListOf<String>()
 
-    fun getDelay(baseMs: Long): Long {
+    fun getTickInterval(): Long {
         val speed = speedMultiplier.coerceIn(0.1f, 10.0f)
-        return (baseMs / speed).toLong().coerceIn(60L, 5000L)
+        return (450L / speed).toLong().coerceIn(70L, 2500L)
     }
 
     fun formatTo10Digits(raw: String): String {
@@ -226,7 +226,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // View Already Taken Numbers Button
         btnViewTaken = Button(this).apply {
             val count = DataStore.takenNumbers.size
             text = "⚠️ View Taken Numbers ($count)"
@@ -391,9 +390,13 @@ class AutoPasteService : AccessibilityService() {
         return true
     }
 
-    /**
-     * Detects the red banner: "Phone is already taken." or "already taken"
-     */
+    fun areInputBoxesOpen(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val fields = mutableListOf<AccessibilityNodeInfo>()
+        findInputs(root, fields)
+        return fields.size >= 2
+    }
+
     fun isPhoneAlreadyTaken(): Boolean {
         val root = rootInActiveWindow ?: return false
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
@@ -408,9 +411,6 @@ class AutoPasteService : AccessibilityService() {
         return false
     }
 
-    /**
-     * STEP 1: Tap REGISTER at the top beside LOGIN
-     */
     fun tapRegister(): Boolean {
         val root = rootInActiveWindow ?: return false
         val screenHeight = resources.displayMetrics.heightPixels
@@ -419,6 +419,7 @@ class AutoPasteService : AccessibilityService() {
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
         findAllNodes(root, allNodes)
 
+        // 1. Search for text "REGISTER" at top
         for (node in allNodes) {
             val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
             if (text.equals("REGISTER", ignoreCase = true) || text.contains("REGISTER", ignoreCase = true)) {
@@ -431,7 +432,7 @@ class AutoPasteService : AccessibilityService() {
             }
         }
 
-        // Fallback: tap right beside LOGIN
+        // 2. Fallback: tap right beside LOGIN
         for (node in allNodes) {
             val text = (node.text?.toString() ?: "").trim()
             if (text.equals("LOGIN", ignoreCase = true)) {
@@ -448,9 +449,6 @@ class AutoPasteService : AccessibilityService() {
         return false
     }
 
-    /**
-     * STEP 2: Paste 10-digit number into Phone and password into Password
-     */
     fun fillCredentials(number: String, pass: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val fields = mutableListOf<AccessibilityNodeInfo>()
@@ -463,9 +461,6 @@ class AutoPasteService : AccessibilityService() {
         return true
     }
 
-    /**
-     * STEP 3: Tap Yellow NEXT (Inside the form)
-     */
     fun tapYellowNext(): Boolean {
         val root = rootInActiveWindow ?: return false
         val screenHeight = resources.displayMetrics.heightPixels
@@ -491,7 +486,7 @@ class AutoPasteService : AccessibilityService() {
     }
 
     /**
-     * STEP 4: Tap Red 4.NEXT (Wipe/reset at bottom right dock)
+     * Taps the Red 4.NEXT button firmly in the bottom dock
      */
     fun tapRedNext(): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -501,6 +496,7 @@ class AutoPasteService : AccessibilityService() {
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
         findAllNodes(root, allNodes)
 
+        // 1. Search for node with "4.NEXT" or "4."
         for (node in allNodes) {
             val t = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
             if (t.contains("4.NEXT", ignoreCase = true) || t.contains("4.", ignoreCase = true)) {
@@ -508,14 +504,13 @@ class AutoPasteService : AccessibilityService() {
                 node.getBoundsInScreen(r)
                 if (r.top >= screenHeight * 0.80 && r.left >= screenWidth * 0.50) {
                     tapNodeDirect(node)
-                    return true
                 }
             }
         }
 
-        // Direct coordinate fallback to bottom-right red button dock
+        // 2. Calibrated coordinate tap on 4th red button in bottom dock (x = 87.5%, y = 94%)
         val redX = screenWidth * 0.875f
-        val redY = screenHeight * 0.950f
+        val redY = screenHeight * 0.940f
         tapCoordinates(redX, redY)
         return true
     }
@@ -626,7 +621,7 @@ class FloatingWidgetService : Service() {
                 currentState = StepState.STEP_1_TAP_REGISTER
                 btnPlay.text = "⏸ PAUSE"
                 btnPlay.setBackgroundColor(Color.parseColor("#E67E22"))
-                runExactSequence()
+                runVerifiedSequence()
             } else {
                 stopAutoLoop("Paused")
             }
@@ -665,14 +660,10 @@ class FloatingWidgetService : Service() {
     }
 
     /**
-     * Exact Sequence:
-     * 1. Tap Register -> wait 1 sec
-     * 2. Paste number and password
-     * 3. Tap yellow NEXT -> wait 2 sec (detects if phone is already taken)
-     * 4. Tap red 4.NEXT to wipe
-     * 5. Wait 2 sec -> loop back to Step 1!
+     * HUMAN-LIKE VERIFIED STATE MACHINE:
+     * Never advances until the screen confirms the action is DONE!
      */
-    private fun runExactSequence() {
+    private fun runVerifiedSequence() {
         if (!isPlaying) return
 
         val total = DataStore.numbers.size
@@ -695,69 +686,89 @@ class FloatingWidgetService : Service() {
 
         when (currentState) {
 
-            // STEP 1: Tap REGISTER ➔ Wait 1 second
+            // STEP 1: Tap REGISTER (Only advances when the input boxes physically appear!)
             StepState.STEP_1_TAP_REGISTER -> {
-                tvStatus.text = "$numIndex 1.Reg (1s)"
+                tvStatus.text = "$numIndex 1.Reg"
+
+                if (service.areInputBoxesOpen()) {
+                    // Form is confirmed open! Move to Step 2
+                    currentState = StepState.STEP_2_PASTE_CREDENTIALS
+                    loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, 200)
+                    return
+                }
+
                 service.tapRegister()
 
+                // Check again on next tick: Will NOT move to Step 2 until boxes appear!
                 loopHandler.postDelayed({
-                    if (!isPlaying) return@postDelayed
-                    currentState = StepState.STEP_2_PASTE_CREDENTIALS
-                    runExactSequence()
-                }, DataStore.getDelay(1000))
+                    if (isPlaying) runVerifiedSequence()
+                }, DataStore.getTickInterval())
             }
 
             // STEP 2: Paste credentials
             StepState.STEP_2_PASTE_CREDENTIALS -> {
                 tvStatus.text = "$numIndex 2.Paste"
-                service.fillCredentials(currentNum, currentPass)
-
-                loopHandler.postDelayed({
-                    if (!isPlaying) return@postDelayed
+                val filled = service.fillCredentials(currentNum, currentPass)
+                if (filled) {
                     currentState = StepState.STEP_3_TAP_YELLOW_NEXT
-                    runExactSequence()
-                }, DataStore.getDelay(350))
+                }
+                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getTickInterval())
             }
 
-            // STEP 3: Tap Yellow NEXT ➔ Wait 2 seconds (Checks if phone taken)
+            // STEP 3: Tap Yellow NEXT (Stays here until submitted or "Phone taken" appears)
             StepState.STEP_3_TAP_YELLOW_NEXT -> {
-                tvStatus.text = "$numIndex 3.Yellow (2s)"
+                tvStatus.text = "$numIndex 3.Yellow"
+
+                // Check for "Phone is already taken" error
+                if (service.isPhoneAlreadyTaken()) {
+                    val record = "Acc #${DataStore.currentIndex + 1}: $currentNum (Already taken)"
+                    DataStore.addTakenNumber(this@FloatingWidgetService, record)
+                    tvStatus.text = "$numIndex ⚠️ Taken!"
+
+                    // Error confirmed! Now advance to wipe screen
+                    currentState = StepState.STEP_4_TAP_RED_NEXT
+                    loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, 400)
+                    return
+                }
+
                 service.tapYellowNext()
 
                 loopHandler.postDelayed({
-                    if (!isPlaying) return@postDelayed
-
-                    // Check for "Phone is already taken" error
-                    if (service.isPhoneAlreadyTaken()) {
-                        val record = "Acc #${DataStore.currentIndex + 1}: $currentNum (Already taken)"
-                        DataStore.addTakenNumber(this@FloatingWidgetService, record)
-                        tvStatus.text = "$numIndex ⚠️ Taken!"
-                    }
-
-                    currentState = StepState.STEP_4_TAP_RED_NEXT
-                    runExactSequence()
-                }, DataStore.getDelay(2000))
+                    if (isPlaying) runVerifiedSequence()
+                }, DataStore.getTickInterval())
             }
 
-            // STEP 4: Tap Red 4.NEXT to wipe ➔ Wait 2 seconds ➔ Tap Register again!
+            // STEP 4: Tap Red 4.NEXT to wipe (Stays here until the screen actually leaves!)
             StepState.STEP_4_TAP_RED_NEXT -> {
                 tvStatus.text = "$numIndex 4.Wipe"
-                service.tapRedNext()
-                DataStore.currentIndex++
 
-                // 2-Second Countdown before tapping Register again!
-                tvStatus.text = "Wait 2s..."
-                loopHandler.postDelayed({
-                    if (!isPlaying) return@postDelayed
-                    tvStatus.text = "Wait 1s..."
+                // Check: Has the screen left the registration form?
+                if (!service.areInputBoxesOpen() && !service.isPhoneAlreadyTaken()) {
+                    // Screen has officially wiped and left!
+                    DataStore.currentIndex++
 
+                    // Clean human 2-second reload pause before starting next account
+                    tvStatus.text = "Wait 2s..."
                     loopHandler.postDelayed({
                         if (!isPlaying) return@postDelayed
-                        currentState = StepState.STEP_1_TAP_REGISTER
-                        runExactSequence()
-                    }, DataStore.getDelay(1000))
+                        tvStatus.text = "Wait 1s..."
 
-                }, DataStore.getDelay(1000))
+                        loopHandler.postDelayed({
+                            if (!isPlaying) return@postDelayed
+                            currentState = StepState.STEP_1_TAP_REGISTER
+                            runVerifiedSequence()
+                        }, 1000)
+
+                    }, 1000)
+                    return
+                }
+
+                // Still on registration screen: Tap Red 4.NEXT again!
+                service.tapRedNext()
+
+                loopHandler.postDelayed({
+                    if (isPlaying) runVerifiedSequence()
+                }, DataStore.getTickInterval())
             }
         }
     }
