@@ -37,7 +37,7 @@ object DataStore {
     var currentIndex = 0
     var speedMultiplier: Float = 1.0f
     var dataSaverEnabled: Boolean = false
-    val takenNumbers = mutableListOf<String>()
+    val failedNumbers = mutableListOf<String>()
 
     fun formatTo10Digits(raw: String): String {
         var s = raw.filter { it.isDigit() }
@@ -65,24 +65,24 @@ object DataStore {
         } else emptyList()
     }
 
-    fun addTakenNumber(context: Context, entry: String) {
-        if (!takenNumbers.contains(entry)) {
-            takenNumbers.add(entry)
-            val file = File(context.filesDir, "taken_numbers.txt")
+    fun addFailedNumber(context: Context, entry: String) {
+        if (!failedNumbers.contains(entry)) {
+            failedNumbers.add(entry)
+            val file = File(context.filesDir, "failed_numbers.txt")
             file.appendText("$entry\n")
         }
     }
 
-    fun loadTakenNumbers(context: Context): List<String> {
-        val file = File(context.filesDir, "taken_numbers.txt")
+    fun loadFailedNumbers(context: Context): List<String> {
+        val file = File(context.filesDir, "failed_numbers.txt")
         return if (file.exists()) {
             file.readLines().filter { it.isNotBlank() }
         } else emptyList()
     }
 
-    fun clearTakenNumbers(context: Context) {
-        takenNumbers.clear()
-        val file = File(context.filesDir, "taken_numbers.txt")
+    fun clearFailedNumbers(context: Context) {
+        failedNumbers.clear()
+        val file = File(context.filesDir, "failed_numbers.txt")
         if (file.exists()) file.delete()
     }
 }
@@ -115,8 +115,8 @@ class MainActivity : AppCompatActivity() {
             DataStore.numbers.addAll(savedList)
         }
 
-        DataStore.takenNumbers.clear()
-        DataStore.takenNumbers.addAll(DataStore.loadTakenNumbers(this))
+        DataStore.failedNumbers.clear()
+        DataStore.failedNumbers.addAll(DataStore.loadFailedNumbers(this))
 
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -246,8 +246,9 @@ class MainActivity : AppCompatActivity() {
         val total = DataStore.numbers.size
         val curNum = if (DataStore.currentIndex < total) DataStore.numbers[DataStore.currentIndex] else "None"
         val idx = DataStore.currentIndex + 1
+        val failedCount = DataStore.failedNumbers.size
         val statusText = customStatus ?: curNum
-        tvAccInfo.text = "Acc #$idx/$total [${DataStore.speedMultiplier}x]:\n$statusText"
+        tvAccInfo.text = "Acc #$idx/$total [Fail: $failedCount]:\n$statusText"
     }
 
     fun applyDataSaver() {
@@ -257,12 +258,13 @@ class MainActivity : AppCompatActivity() {
 
     fun wipeCacheAndAdvanceToNext(onComplete: (() -> Unit)? = null) {
         webView.evaluateJavascript(
-            "(function() { var t = (document.body.innerText || '').toLowerCase(); return t.includes('already taken') || t.includes('already exist'); })();"
+            "(function() { var t = (document.body.innerText || '').toLowerCase(); return t.includes('already taken') || t.includes('already exist') || (t.includes('phone') && t.includes('taken')); })();"
         ) { result ->
             if (result == "true" && DataStore.currentIndex < DataStore.numbers.size) {
                 val num = DataStore.numbers[DataStore.currentIndex]
-                DataStore.addTakenNumber(this, "Acc #${DataStore.currentIndex + 1}: $num (Already taken)")
-                Toast.makeText(this, "⚠️ $num logged as Already Taken!", Toast.LENGTH_SHORT).show()
+                val record = "Acc #${DataStore.currentIndex + 1}: $num (Already taken)"
+                DataStore.addFailedNumber(this, record)
+                Toast.makeText(this, "⚠️ $num saved to Failed List!", Toast.LENGTH_SHORT).show()
             }
 
             CookieManager.getInstance().removeAllCookies(null)
@@ -306,12 +308,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * VERIFIED CYCLE WITH AUTOMATIC RE-PASTE ON FAILURE:
-     * Step 1: Open Register (skips if form is already open)
-     * Step 2: Pastes credentials and VERIFIES if inputs have text.
-     *         -> If empty, waits 3 seconds and re-pastes!
-     * Step 3: Taps Yellow NEXT only after verified.
-     * Step 4: Wipes with 4.NEXT and continues.
+     * VERIFIED CYCLE WITH AUTOMATIC 3-SECOND RE-PASTE:
+     * 1. Register screen opens -> waits 1 second.
+     * 2. Pastes credentials -> checks if boxes actually received text.
+     *    -> If empty, pauses 3 seconds and re-pastes!
+     * 3. Taps Yellow NEXT (Strictly ignores Terms link).
+     * 4. Wipes cache, logs failed numbers, and continues.
      */
     private fun runSmartVerifiedCycle() {
         if (!isAutoRunning) return
@@ -326,7 +328,7 @@ class MainActivity : AppCompatActivity() {
         val pass = DataStore.singlePassword
         updateTopBar()
 
-        // 1. Check if the registration form is already open
+        // Check if registration form is already open
         webView.evaluateJavascript("""
             (function() {
                 var inputs = document.querySelectorAll('input');
@@ -334,8 +336,10 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()) { isOpen ->
             if (isOpen == "true") {
-                // Form is already open! Go straight to pasting
-                attemptPasteAndVerify(currentNum, pass)
+                // Form is already on screen: wait 1 sec, then paste
+                autoHandler.postDelayed({
+                    if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
+                }, 1000)
             } else {
                 // Tap REGISTER
                 webView.evaluateJavascript("""
@@ -351,32 +355,27 @@ class MainActivity : AppCompatActivity() {
                     })();
                 """.trimIndent(), null)
 
-                // Wait 2.0s for form to open, then paste
+                // Wait 1.5s for form to appear, then wait 1s before pasting
                 autoHandler.postDelayed({
-                    if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
-                }, 2000)
+                    if (isAutoRunning) {
+                        autoHandler.postDelayed({
+                            if (isAutoRunning) attemptPasteAndVerify(currentNum, pass)
+                        }, 1000)
+                    }
+                }, 1500)
             }
         }
     }
 
     /**
-     * Pastes credentials and checks if they actually entered the boxes.
-     * If empty, waits 3 seconds and re-pastes!
+     * Injects Phone and Password, verifies they entered the box.
+     * If empty, waits 3 seconds and tries again!
      */
     private fun attemptPasteAndVerify(phoneNum: String, passStr: String) {
         if (!isAutoRunning) return
 
         val pasteScript = """
             (function(pNum, pwd) {
-                // Ensure checkbox is checked
-                var cbs = document.querySelectorAll('input[type="checkbox"]');
-                cbs.forEach(function(cb) {
-                    if (!cb.checked) {
-                        cb.click();
-                        cb.checked = true;
-                    }
-                });
-
                 var inputs = document.querySelectorAll('input');
                 var phone = null;
                 var pass = null;
@@ -416,11 +415,11 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript(pasteScript, null)
 
-        // Wait 1.0s and verify if the boxes are actually filled
+        // Wait 800ms and verify if the boxes are full
         autoHandler.postDelayed({
             if (!isAutoRunning) return@postDelayed
 
-            val checkFilledScript = """
+            val checkScript = """
                 (function() {
                     var inputs = document.querySelectorAll('input');
                     var phoneVal = '';
@@ -440,13 +439,15 @@ class MainActivity : AppCompatActivity() {
                 })();
             """.trimIndent()
 
-            webView.evaluateJavascript(checkFilledScript) { isFilled ->
+            webView.evaluateJavascript(checkScript) { isFilled ->
                 if (isFilled == "true") {
-                    // Credentials verified inside the boxes! Proceed to Yellow NEXT
-                    proceedToYellowNext()
+                    // Confirmed full! Wait 1.0s and tap Yellow NEXT
+                    autoHandler.postDelayed({
+                        if (isAutoRunning) proceedToYellowNext()
+                    }, 1000)
                 } else {
-                    // Boxes are still empty! Wait 3 seconds and re-paste
-                    updateTopBar("Empty! Retrying in 3s...")
+                    // Missed! Wait 3 seconds and re-paste
+                    updateTopBar("Missed! Re-pasting in 3s...")
                     autoHandler.postDelayed({
                         if (isAutoRunning) {
                             updateTopBar()
@@ -456,23 +457,48 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-        }, 1000)
+        }, 800)
     }
 
+    /**
+     * Taps Yellow NEXT: Strictly targets the button and ignores Terms & Conditions links
+     */
     private fun proceedToYellowNext() {
         if (!isAutoRunning) return
 
-        // Tap Yellow NEXT
         val clickYellowJs = """
             (function() {
-                var buttons = document.querySelectorAll('button, div, a, input[type="submit"]');
-                for (var i = 0; i < buttons.length; i++) {
-                    var t = (buttons[i].innerText || buttons[i].value || '').trim();
-                    if (t === 'NEXT' || t === 'Next') {
-                        buttons[i].scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        buttons[i].click();
-                        return true;
+                var candidates = document.querySelectorAll('button, div, a');
+                var nextBtn = null;
+
+                for (var i = 0; i < candidates.length; i++) {
+                    var el = candidates[i];
+                    var t = (el.innerText || el.textContent || '').trim().toUpperCase();
+                    // Match exact "NEXT" only
+                    if (t === 'NEXT') {
+                        var html = el.outerHTML.toLowerCase();
+                        // Ignore any element containing terms or conditions
+                        if (!html.includes('term') && !html.includes('condition')) {
+                            nextBtn = el;
+                            break;
+                        }
                     }
+                }
+
+                if (nextBtn) {
+                    var target = nextBtn;
+                    if (target.parentElement && (target.parentElement.tagName === 'BUTTON' || target.parentElement.getAttribute('role') === 'button')) {
+                        target = target.parentElement;
+                    }
+                    target.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    target.focus();
+
+                    // Send complete touch + click sequence
+                    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                    target.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                    target.click();
+                    return true;
                 }
                 return false;
             })();
@@ -480,15 +506,15 @@ class MainActivity : AppCompatActivity() {
 
         webView.evaluateJavascript(clickYellowJs, null)
 
-        // Wait 3.0s for submission to process & check for error
+        // Wait 3.0s for submission, check for error, then wipe
         autoHandler.postDelayed({
             if (!isAutoRunning) return@postDelayed
 
             wipeCacheAndAdvanceToNext {
-                // Wait 3.0s for fresh page, then start next account
+                // Wait 2.5s for fresh clean page, then repeat
                 autoHandler.postDelayed({
                     if (isAutoRunning) runSmartVerifiedCycle()
-                }, 3000)
+                }, 2500)
             }
 
         }, 3000)
@@ -553,21 +579,52 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val btnTaken = Button(this).apply {
-            text = "⚠️ View Taken Numbers (${DataStore.takenNumbers.size})"
+        val btnFailed = Button(this).apply {
+            text = "⚠️ View Failed Numbers (${DataStore.failedNumbers.size})"
             setBackgroundColor(Color.parseColor("#C0392B"))
             setTextColor(Color.WHITE)
             setOnClickListener {
-                val list = DataStore.loadTakenNumbers(this@MainActivity)
-                val msg = if (list.isEmpty()) "No taken numbers yet." else list.joinToString("\n")
+                val list = DataStore.loadFailedNumbers(this@MainActivity)
+                val msg = if (list.isEmpty()) "No failed numbers recorded." else list.joinToString("\n")
                 AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Already Taken Numbers (${list.size})")
+                    .setTitle("Failed Numbers (${list.size})")
                     .setMessage(msg)
                     .setPositiveButton("OK", null)
                     .setNegativeButton("Clear") { _, _ ->
-                        DataStore.clearTakenNumbers(this@MainActivity)
-                        text = "⚠️ View Taken Numbers (0)"
+                        DataStore.clearFailedNumbers(this@MainActivity)
+                        text = "⚠️ View Failed Numbers (0)"
+                        updateTopBar()
                     }.show()
+            }
+        }
+
+        // Re-Run Failed Numbers Button
+        val btnReRun = Button(this).apply {
+            text = "🔄 Re-Run Failed Numbers"
+            setBackgroundColor(Color.parseColor("#E67E22"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                val rawFailed = DataStore.loadFailedNumbers(this@MainActivity)
+                val extracted = mutableListOf<String>()
+
+                for (line in rawFailed) {
+                    val parts = line.split(":")
+                    if (parts.size >= 2) {
+                        val numPart = parts[1].split(" ")[0].trim()
+                        val cleaned = DataStore.formatTo10Digits(numPart)
+                        if (cleaned.length >= 10) extracted.add(cleaned)
+                    }
+                }
+
+                if (extracted.isNotEmpty()) {
+                    DataStore.numbers.clear()
+                    DataStore.numbers.addAll(extracted)
+                    DataStore.currentIndex = 0
+                    updateTopBar()
+                    Toast.makeText(this@MainActivity, "Loaded ${extracted.size} failed numbers for re-run!", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "No failed numbers to re-run!", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
@@ -579,7 +636,9 @@ class MainActivity : AppCompatActivity() {
         layout.addView(cbDataSaver)
         layout.addView(btnPick)
         layout.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 15) })
-        layout.addView(btnTaken)
+        layout.addView(btnFailed)
+        layout.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 15) })
+        layout.addView(btnReRun)
 
         AlertDialog.Builder(this)
             .setView(scroll)
