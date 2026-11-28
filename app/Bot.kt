@@ -3,7 +3,6 @@ package com.example.autobot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -42,7 +41,11 @@ object DataStore {
     var singlePassword = ""
     var currentIndex = 0
     var speedMultiplier: Float = 1.0f
-    val takenNumbers = mutableListOf<String>()
+
+    fun getStepDelay(): Long {
+        val speed = speedMultiplier.coerceIn(0.1f, 10.0f)
+        return (600L / speed).toLong().coerceIn(80L, 3500L)
+    }
 
     fun formatTo10Digits(raw: String): String {
         var s = raw.filter { it.isDigit() }
@@ -69,27 +72,6 @@ object DataStore {
             file.readLines().map { formatTo10Digits(it) }.filter { it.isNotEmpty() }
         } else emptyList()
     }
-
-    fun addTakenNumber(context: Context, entry: String) {
-        if (!takenNumbers.contains(entry)) {
-            takenNumbers.add(entry)
-            val file = File(context.filesDir, "taken_numbers.txt")
-            file.appendText("$entry\n")
-        }
-    }
-
-    fun loadTakenNumbers(context: Context): List<String> {
-        val file = File(context.filesDir, "taken_numbers.txt")
-        return if (file.exists()) {
-            file.readLines().filter { it.isNotBlank() }
-        } else emptyList()
-    }
-
-    fun clearTakenNumbers(context: Context) {
-        takenNumbers.clear()
-        val file = File(context.filesDir, "taken_numbers.txt")
-        if (file.exists()) file.delete()
-    }
 }
 
 // ================= 1. SETUP SCREEN =================
@@ -100,7 +82,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvFileStatus: TextView
     private lateinit var tvSpeedLabel: TextView
     private lateinit var sbSpeed: SeekBar
-    private lateinit var btnViewTaken: Button
     private val PICK_FILE_CODE = 1001
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,9 +94,6 @@ class MainActivity : AppCompatActivity() {
             DataStore.numbers.clear()
             DataStore.numbers.addAll(savedList)
         }
-
-        DataStore.takenNumbers.clear()
-        DataStore.takenNumbers.addAll(DataStore.loadTakenNumbers(this))
 
         val rootScroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -205,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvFileStatus = TextView(this).apply {
-            text = if (DataStore.numbers.isNotEmpty()) "📁 Storage: ${DataStore.numbers.size} numbers ready" else "No file imported yet"
+            text = if (DataStore.numbers.isNotEmpty()) "📁 Storage: ${DataStore.numbers.size} numbers ready (10 digits)" else "No file imported yet"
             setTextColor(if (DataStore.numbers.isNotEmpty()) Color.parseColor("#00FFCC") else Color.GRAY)
             textSize = 14f
             setPadding(0, 15, 0, 5)
@@ -218,16 +196,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply { type = "text/*" }
                 startActivityForResult(intent, PICK_FILE_CODE)
-            }
-        }
-
-        btnViewTaken = Button(this).apply {
-            val count = DataStore.takenNumbers.size
-            text = "⚠️ View Taken Numbers ($count)"
-            setBackgroundColor(Color.parseColor("#C0392B"))
-            setTextColor(Color.WHITE)
-            setOnClickListener {
-                showTakenNumbersDialog()
             }
         }
 
@@ -279,47 +247,10 @@ class MainActivity : AppCompatActivity() {
         layout.addView(etStartIndex)
         layout.addView(tvFileStatus)
         layout.addView(btnPickFile)
-        layout.addView(btnViewTaken)
         layout.addView(View(this).apply { minimumHeight = 25 })
         layout.addView(btnStart)
 
         setContentView(rootScroll)
-    }
-
-    private fun showTakenNumbersDialog() {
-        val list = DataStore.loadTakenNumbers(this)
-        val msg = if (list.isEmpty()) {
-            "No taken numbers recorded yet."
-        } else {
-            list.joinToString("\n")
-        }
-
-        val scroll = ScrollView(this)
-        val tv = TextView(this).apply {
-            text = msg
-            textSize = 14f
-            setPadding(30, 20, 30, 20)
-            setTextIsSelectable(true)
-        }
-        scroll.addView(tv)
-
-        AlertDialog.Builder(this)
-            .setTitle("Already Taken Numbers (${list.size})")
-            .setView(scroll)
-            .setPositiveButton("OK", null)
-            .setNegativeButton("Clear List") { _, _ ->
-                DataStore.clearTakenNumbers(this)
-                btnViewTaken.text = "⚠️ View Taken Numbers (0)"
-                Toast.makeText(this, "Taken numbers cleared!", Toast.LENGTH_SHORT).show()
-            }
-            .show()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (::btnViewTaken.isInitialized) {
-            btnViewTaken.text = "⚠️ View Taken Numbers (${DataStore.loadTakenNumbers(this).size})"
-        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -340,8 +271,6 @@ class MainActivity : AppCompatActivity() {
                         tvFileStatus.text = "✅ Loaded ${list.size} numbers (10 digits each)!"
                         tvFileStatus.setTextColor(Color.parseColor("#00FFCC"))
                         Toast.makeText(this, "Imported ${list.size} numbers successfully!", Toast.LENGTH_LONG).show()
-                    } else {
-                        Toast.makeText(this, "File was empty!", Toast.LENGTH_SHORT).show()
                     }
                 } catch (e: Exception) {
                     Toast.makeText(this, "Failed to read file", Toast.LENGTH_SHORT).show()
@@ -361,7 +290,7 @@ class AutoPasteService : AccessibilityService() {
     fun tapCoordinates(x: Float, y: Float): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0, 100) // 1 clean 100ms touch
+            val stroke = GestureDescription.StrokeDescription(path, 0, 150)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             return dispatchGesture(gesture, null, null)
         }
@@ -392,22 +321,8 @@ class AutoPasteService : AccessibilityService() {
         return fields.size >= 2
     }
 
-    fun isPhoneAlreadyTaken(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val allNodes = mutableListOf<AccessibilityNodeInfo>()
-        findAllNodes(root, allNodes)
-
-        for (node in allNodes) {
-            val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").lowercase()
-            if (text.contains("already taken") || text.contains("already exist") || (text.contains("phone") && text.contains("taken"))) {
-                return true
-            }
-        }
-        return false
-    }
-
     /**
-     * 1 Clean Tap on REGISTER
+     * STEP 1: Tap REGISTER (Top yellow text beside LOGIN)
      */
     fun tapRegister(): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -417,6 +332,7 @@ class AutoPasteService : AccessibilityService() {
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
         findAllNodes(root, allNodes)
 
+        // 1. Direct search for text "REGISTER" at top
         for (node in allNodes) {
             val text = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
             if (text.equals("REGISTER", ignoreCase = true) || text.contains("REGISTER", ignoreCase = true)) {
@@ -429,7 +345,7 @@ class AutoPasteService : AccessibilityService() {
             }
         }
 
-        // Fallback: tap right beside LOGIN
+        // 2. Fallback: Find "LOGIN" at the top and tap directly to its right
         for (node in allNodes) {
             val text = (node.text?.toString() ?: "").trim()
             if (text.equals("LOGIN", ignoreCase = true)) {
@@ -446,6 +362,9 @@ class AutoPasteService : AccessibilityService() {
         return false
     }
 
+    /**
+     * STEP 2: Paste 10-digit number into Phone and password into Password
+     */
     fun fillCredentials(number: String, pass: String): Boolean {
         val root = rootInActiveWindow ?: return false
         val fields = mutableListOf<AccessibilityNodeInfo>()
@@ -459,7 +378,7 @@ class AutoPasteService : AccessibilityService() {
     }
 
     /**
-     * 1 Clean Tap on Yellow NEXT
+     * STEP 3: Tap Yellow NEXT (Must be above bottom dock: top < 85% screen height)
      */
     fun tapYellowNext(): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -473,6 +392,7 @@ class AutoPasteService : AccessibilityService() {
             if (t.equals("NEXT", ignoreCase = true) && !t.contains("4.")) {
                 val r = Rect()
                 node.getBoundsInScreen(r)
+                // Yellow NEXT sits inside the form (top < 85% of screen)
                 if (r.top < screenHeight * 0.85 && r.top > screenHeight * 0.30) {
                     tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
                     tapCoordinates(screenWidth * 0.5f, r.centerY().toFloat())
@@ -486,7 +406,7 @@ class AutoPasteService : AccessibilityService() {
     }
 
     /**
-     * 1 Clean Tap on Red 4.NEXT
+     * STEP 4: Tap Red 4.NEXT (At the very bottom right dock)
      */
     fun tapRedNext(): Boolean {
         val root = rootInActiveWindow ?: return false
@@ -496,7 +416,7 @@ class AutoPasteService : AccessibilityService() {
         val allNodes = mutableListOf<AccessibilityNodeInfo>()
         findAllNodes(root, allNodes)
 
-        // 1. Search node with "4.NEXT"
+        // 1. Search for node with "4.NEXT" or "4." in bottom dock
         for (node in allNodes) {
             val t = (node.text?.toString() ?: node.contentDescription?.toString() ?: "").trim()
             if (t.contains("4.NEXT", ignoreCase = true) || t.contains("4.", ignoreCase = true)) {
@@ -509,9 +429,9 @@ class AutoPasteService : AccessibilityService() {
             }
         }
 
-        // 2. Exact coordinate of red 4.NEXT button
+        // 2. Direct coordinate fallback: Exact center of 4th red button in bottom dock
         val redX = screenWidth * 0.875f
-        val redY = screenHeight * 0.940f
+        val redY = screenHeight * 0.965f
         tapCoordinates(redX, redY)
         return true
     }
@@ -535,6 +455,13 @@ class AutoPasteService : AccessibilityService() {
 }
 
 // ================= 3. COMPACT FLOATING WIDGET =================
+enum class StepState {
+    STEP_1_TAP_REGISTER,
+    STEP_2_PASTE_CREDENTIALS,
+    STEP_3_TAP_YELLOW_NEXT,
+    STEP_4_TAP_RED_NEXT
+}
+
 class FloatingWidgetService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var floatView: LinearLayout
@@ -542,6 +469,7 @@ class FloatingWidgetService : Service() {
     private lateinit var tvStatus: TextView
 
     private var isPlaying = false
+    private var currentState = StepState.STEP_1_TAP_REGISTER
     private val loopHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -611,9 +539,10 @@ class FloatingWidgetService : Service() {
         btnPlay.setOnClickListener {
             if (!isPlaying) {
                 isPlaying = true
+                currentState = StepState.STEP_1_TAP_REGISTER
                 btnPlay.text = "⏸ PAUSE"
                 btnPlay.setBackgroundColor(Color.parseColor("#E67E22"))
-                runSingleTapSequence()
+                runVerifiedSequence()
             } else {
                 stopAutoLoop("Paused")
             }
@@ -652,10 +581,14 @@ class FloatingWidgetService : Service() {
     }
 
     /**
-     * CLEAN 1-TAP SEQUENCE:
-     * 1 Tap on Register -> wait for boxes -> Paste -> 1 Tap on Yellow -> wait 2s -> 1 Tap on Red 4.NEXT to wipe -> wait 2s -> next!
+     * Complete Unblocked Sequence:
+     * 1. Tap REGISTER (or skips to paste if boxes already open)
+     * 2. Pastes 10-digit number & password
+     * 3. Taps Yellow NEXT
+     * 4. Taps Red 4.NEXT immediately after!
+     * 5. Advances count, loops back to Step 1!
      */
-    private fun runSingleTapSequence() {
+    private fun runVerifiedSequence() {
         if (!isPlaying) return
 
         val total = DataStore.numbers.size
@@ -676,62 +609,57 @@ class FloatingWidgetService : Service() {
         val currentPass = DataStore.singlePassword
         val numIndex = "[${DataStore.currentIndex + 1}/$total]"
 
-        // ACTION 1: 1 Tap on REGISTER (or proceed if already open)
-        tvStatus.text = "$numIndex 1.Reg"
-        if (!service.areInputBoxesOpen()) {
-            service.tapRegister()
-        }
+        when (currentState) {
 
-        // Wait 1.2s for form to open
-        loopHandler.postDelayed({
-            if (!isPlaying) return@postDelayed
+            // STEP 1: Tap REGISTER
+            StepState.STEP_1_TAP_REGISTER -> {
+                tvStatus.text = "$numIndex 1.Reg"
 
-            // ACTION 2: Paste credentials
-            tvStatus.text = "$numIndex 2.Paste"
-            service.fillCredentials(currentNum, currentPass)
+                if (service.areInputBoxesOpen()) {
+                    currentState = StepState.STEP_2_PASTE_CREDENTIALS
+                    loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, 150)
+                    return
+                }
 
-            // Wait 500ms
-            loopHandler.postDelayed({
-                if (!isPlaying) return@postDelayed
+                service.tapRegister()
 
-                // ACTION 3: 1 Tap on Yellow NEXT
+                loopHandler.postDelayed({
+                    if (service.areInputBoxesOpen()) {
+                        currentState = StepState.STEP_2_PASTE_CREDENTIALS
+                    }
+                    if (isPlaying) runVerifiedSequence()
+                }, DataStore.getStepDelay())
+            }
+
+            // STEP 2: Paste credentials (strictly 10 digits)
+            StepState.STEP_2_PASTE_CREDENTIALS -> {
+                tvStatus.text = "$numIndex 2.Paste"
+                val filled = service.fillCredentials(currentNum, currentPass)
+                if (filled) {
+                    currentState = StepState.STEP_3_TAP_YELLOW_NEXT
+                }
+                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay())
+            }
+
+            // STEP 3: Tap Yellow NEXT, then proceed directly to Red NEXT
+            StepState.STEP_3_TAP_YELLOW_NEXT -> {
                 tvStatus.text = "$numIndex 3.Yellow"
                 service.tapYellowNext()
+                currentState = StepState.STEP_4_TAP_RED_NEXT // Moves directly to Red Next!
+                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay())
+            }
 
-                // Wait 2.0s for submission
-                loopHandler.postDelayed({
-                    if (!isPlaying) return@postDelayed
-
-                    // Check for "Phone is already taken"
-                    if (service.isPhoneAlreadyTaken()) {
-                        val record = "Acc #${DataStore.currentIndex + 1}: $currentNum (Already taken)"
-                        DataStore.addTakenNumber(this@FloatingWidgetService, record)
-                        tvStatus.text = "$numIndex ⚠️ Taken!"
-                    }
-
-                    // ACTION 4: 1 Clean Tap on Red 4.NEXT to wipe cache!
-                    tvStatus.text = "$numIndex 4.Wipe"
-                    service.tapRedNext()
+            // STEP 4: Tap Red 4.NEXT at the bottom right dock
+            StepState.STEP_4_TAP_RED_NEXT -> {
+                tvStatus.text = "$numIndex 4.Red"
+                val tapped = service.tapRedNext()
+                if (tapped) {
                     DataStore.currentIndex++
-
-                    // Clean 2-Second Pause to let the wipe finish
-                    tvStatus.text = "Wait 2s..."
-                    loopHandler.postDelayed({
-                        if (!isPlaying) return@postDelayed
-                        tvStatus.text = "Wait 1s..."
-
-                        loopHandler.postDelayed({
-                            if (!isPlaying) return@postDelayed
-                            runSingleTapSequence() // Cleanly starts next account!
-                        }, 1000)
-
-                    }, 1000)
-
-                }, 2000) // 2 sec wait after Yellow NEXT
-
-            }, 500) // 500ms wait after Paste
-
-        }, 1200) // 1.2s wait after Register
+                    currentState = StepState.STEP_1_TAP_REGISTER // Repeat for next number!
+                }
+                loopHandler.postDelayed({ if (isPlaying) runVerifiedSequence() }, DataStore.getStepDelay() * 2)
+            }
+        }
     }
 
     private fun stopAutoLoop(statusMsg: String) {
